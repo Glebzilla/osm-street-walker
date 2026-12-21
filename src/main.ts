@@ -12,7 +12,7 @@ import { Xmas3DLayer } from './render/xmas3d';
 import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
 import {
   PRESETS, PRESET_BY_ID, presetsForGeom, findMatchingPreset, tagValuesFor, iconForTagKey,
-  iconForTagValue, colorForTags, describeTag, type GeomKind, type Preset,
+  iconForTagValue, colorForTags, describeTag, labelForKey, addableTagsFor, type GeomKind, type Preset,
 } from './presets';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
@@ -849,6 +849,56 @@ function renderSelectedPanel(): void {
     line.append(k, v, del);
     selectedTagsEl.appendChild(line);
   }
+  // Добавить тег вручную: ключ + значение, с подсказками популярных тегов и их значений.
+  const addLine = document.createElement('div');
+  addLine.className = 'tag-line tag-new';
+  const kIn = document.createElement('input');
+  kIn.className = 'tag-k';
+  kIn.placeholder = 'ключ';
+  kIn.title = 'Новый тег: ключ (например, tactile_paving)';
+  kIn.setAttribute('list', 'tag-key-hints');
+  const vIn = document.createElement('input');
+  vIn.className = 'tag-v';
+  vIn.placeholder = 'значение';
+  vIn.title = 'Новый тег: значение';
+  vIn.setAttribute('list', 'tag-value-hints');
+  const keyHints = document.createElement('datalist');
+  keyHints.id = 'tag-key-hints';
+  for (const hint of addableTagsFor(geom, tags)) {
+    const opt = document.createElement('option');
+    opt.value = hint.key;
+    opt.label = hint.label;
+    keyHints.appendChild(opt);
+  }
+  const valHints = document.createElement('datalist');
+  valHints.id = 'tag-value-hints';
+  const fillValHints = (): void => {
+    valHints.textContent = '';
+    const key = kIn.value.trim();
+    if (!key) return;
+    for (const entry of tagValuesFor(geom, key, '')) {
+      const opt = document.createElement('option');
+      opt.value = entry.value;
+      opt.label = entry.label;
+      valHints.appendChild(opt);
+    }
+  };
+  kIn.addEventListener('input', fillValHints);
+  const addBtn = document.createElement('button');
+  addBtn.type = 'button';
+  addBtn.className = 'tag-add-btn';
+  addBtn.textContent = '+';
+  addBtn.title = 'Добавить тег';
+  const commitAdd = (): void => {
+    const key = kIn.value.trim();
+    if (!key) { kIn.focus(); return; }
+    const value = vIn.value.trim();
+    mutateSelectedTags('добавлен тег ' + key + (value ? ' = ' + value : ''), (t) => { t[key] = value; });
+  };
+  addBtn.addEventListener('click', commitAdd);
+  vIn.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); commitAdd(); } });
+  addLine.append(kIn, vIn, addBtn);
+  selectedTagsEl.append(addLine, keyHints, valHints);
 }
 function mutateSelectedTags(historyLabel: string, mutate: (tags: Record<string, string>) => void): void {
   const obj = selectedNode() ?? selectedWay();
@@ -895,12 +945,14 @@ function applyPresetToSelected(preset: Preset): void {
 }
 
 // ── Кольцевое меню ───────────────────────────────────────────────────────────
-type RingView = 'root' | 'presets' | 'values';
+type RingView = 'root' | 'presets' | 'values' | 'addtag';
 interface RingState {
   center: { x: number; y: number };
   view: RingView;
   valueKey?: string;
   cameFromRoot?: boolean;
+  /** Куда вернуться из списка значений: в корень к тегам или к списку «Добавить тег». */
+  returnTo?: 'root' | 'addtag';
   /** Страница длинного списка (пресеты, значения, теги): на одной ромашке не больше 8 лепестков. */
   page?: number;
 }
@@ -976,6 +1028,12 @@ function renderRing(): void {
   const nextItem = (label: string, page: number, pageCount: number, action: () => void): Item => ({
     icon: '▶', text: pageText(page, pageCount), label, details: ['Следующая страница (' + (page + 2) + ' из ' + pageCount + ')'], color: '#4be3e0', extraClass: 'pager', action,
   });
+  /** Короткая подпись на лепестке значения: русское название, если помещается, иначе само значение. */
+  const valueText = (label: string, value: string): string | undefined => {
+    if (label.length <= 10) return label;
+    if (value.length <= 7) return value;
+    return undefined;
+  };
 
   if (view === 'presets') {
     const presets = presetsForGeom(geom);
@@ -987,6 +1045,7 @@ function renderRing(): void {
     slice.forEach((preset, i) => {
       items.push({
         icon: preset.icon,
+        text: undefined,
         label: preset.label + (pageCount > 1 ? ' · типы ' + (page + 1) + '/' + pageCount : ''),
         details: Object.entries(preset.tags).map(([k, v]) => k + ' = ' + v),
         color: MARKER_COLORS[(i + page * RING_PAGE_SIZE) % MARKER_COLORS.length],
@@ -1007,54 +1066,102 @@ function renderRing(): void {
     }
   } else if (view === 'root') {
     const all = Object.entries(tags);
-    // Если тегов много — по 5 на страницу, чтобы вместе с «ещё», «назад» и «Сменить тип» вышло не больше 8 лепестков.
-    const perPage = all.length > RING_PAGE_SIZE ? RING_PAGE_SIZE - 1 : RING_PAGE_SIZE;
+    // В корне ещё два служебных лепестка («Добавить тег» и «Сменить тип»), поэтому при 7+ тегах — по 4 на страницу.
+    const perPage = all.length > 6 ? 4 : RING_PAGE_SIZE;
     const pageCount = Math.max(1, Math.ceil(all.length / perPage));
     const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
     const slice = all.slice(page * perPage, page * perPage + perPage);
     slice.forEach(([key, value], i) => {
       items.push({
         icon: iconForTagKey(key),
-        text: value.length <= 6 ? value : undefined,
-        label: key + ' = ' + value,
-        details: [key + ' = ' + value, describeTag(key, value)],
+        text: value.length <= 8 ? value : undefined,
+        // В превью — человекочитаемое название тега, ниже — key = value.
+        label: labelForKey(key) + ' — ' + describeTag(key, value),
+        details: [key + ' = ' + value],
         color: MARKER_COLORS[(i + page * perPage + 1) % MARKER_COLORS.length],
-        action: () => go({ center, view: 'values', valueKey: key, page: 0 }),
+        action: () => go({ center, view: 'values', valueKey: key, returnTo: 'root', page: 0 }),
       });
     });
     if (page > 0) items.push(prevItem('Предыдущие теги', () => go({ center, view: 'root', page: page - 1 })));
     if (page < pageCount - 1) items.push(nextItem('Ещё теги', page, pageCount, () => go({ center, view: 'root', page: page + 1 })));
     items.push({
+      icon: '➕', text: 'тег', label: 'Добавить тег', details: ['Выбрать тег, которого ещё нет на объекте', 'например: тактильное покрытие, навес, скамейка'],
+      color: '#5be37f', extraClass: 'add-tag',
+      action: () => go({ center, view: 'addtag', page: 0 }),
+    });
+    items.push({
       icon: '⟳', label: 'Сменить тип', details: ['Выбрать другой пресет объекта'], color: 'var(--orange)', extraClass: 'change-type',
       action: () => go({ center, view: 'presets', cameFromRoot: true, page: 0 }),
     });
+  } else if (view === 'addtag') {
+    const list = addableTagsFor(geom, tags);
+    const perPage = list.length > 6 ? 5 : RING_PAGE_SIZE;
+    const pageCount = Math.max(1, Math.ceil(list.length / perPage));
+    const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
+    const slice = list.slice(page * perPage, page * perPage + perPage);
+    slice.forEach((t, i) => {
+      items.push({
+        icon: t.icon,
+        text: t.key.length <= 9 ? t.key : undefined,
+        label: t.label + ' (' + t.key + ')',
+        details: ['Добавить тег ' + t.key + ' и выбрать значение'],
+        color: MARKER_COLORS[(i + page * perPage) % MARKER_COLORS.length],
+        action: () => go({ center, view: 'values', valueKey: t.key, returnTo: 'addtag', page: 0 }),
+      });
+    });
+    if (page > 0) {
+      items.push(prevItem('Предыдущие теги', () => go({ center, view: 'addtag', page: page - 1 })));
+    } else {
+      items.push(backItem('Назад к тегам', () => go({ center, view: 'root', page: 0 })));
+    }
+    if (page < pageCount - 1) {
+      items.push(nextItem('Ещё теги для добавления', page, pageCount, () => go({ center, view: 'addtag', page: page + 1 })));
+    }
   } else if (view === 'values' && ringState.valueKey) {
     const key = ringState.valueKey;
     const current = tags[key] ?? '';
     const values = tagValuesFor(geom, key, current);
-    const pageCount = Math.max(1, Math.ceil(values.length / RING_PAGE_SIZE));
+    // Плюс лепесток «своё значение» (✏️) — поэтому при 6+ значениях по 5 на страницу.
+    const perPage = values.length > 5 ? 5 : RING_PAGE_SIZE;
+    const pageCount = Math.max(1, Math.ceil(values.length / perPage));
     const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
-    const slice = values.slice(page * RING_PAGE_SIZE, page * RING_PAGE_SIZE + RING_PAGE_SIZE);
+    const slice = values.slice(page * perPage, page * perPage + perPage);
+    const returnTo = ringState.returnTo === 'addtag' ? 'addtag' : 'root';
     slice.forEach((entry, i) => {
       items.push({
         icon: iconForTagValue(key, entry.value),
-        text: entry.value.length <= 7 ? entry.value : undefined,
+        text: valueText(entry.label, entry.value),
         label: entry.label + ' · ' + key + ' = ' + entry.value,
-        details: [key + ' = ' + entry.value, entry.label],
-        color: MARKER_COLORS[(i + page * RING_PAGE_SIZE) % MARKER_COLORS.length],
+        details: [key + ' = ' + entry.value],
+        color: MARKER_COLORS[(i + page * perPage) % MARKER_COLORS.length],
         action: () => {
           setSelectedTagValue(key, entry.value, key + ' = ' + entry.value);
           go({ center, view: 'root', page: 0 });
         },
       });
     });
+    // «Своё значение» — для тегов со свободным значением (название, номер, оператор и т.п.).
+    items.push({
+      icon: '✏️', text: 'своё', label: 'Ввести своё значение', details: [key + ' = …', 'Для свободных тегов: название, номер, оператор и др.'],
+      color: '#ffa63d', extraClass: 'custom-value',
+      action: () => {
+        const entered = window.prompt('Значение тега ' + key + ' (' + labelForKey(key) + '):', current);
+        if (entered === null) return;
+        const value = entered.trim();
+        if (!value) return;
+        setSelectedTagValue(key, value, key + ' = ' + value);
+        go({ center, view: 'root', page: 0 });
+      },
+    });
     if (page > 0) {
-      items.push(prevItem('Предыдущие значения', () => go({ center, view: 'values', valueKey: key, page: page - 1 })));
+      items.push(prevItem('Предыдущие значения', () => go({ center, view: 'values', valueKey: key, returnTo, page: page - 1 })));
+    } else if (returnTo === 'addtag') {
+      items.push(backItem('Назад к списку тегов', () => go({ center, view: 'addtag', page: 0 })));
     } else {
       items.push(backItem('Назад к тегам', () => go({ center, view: 'root', page: 0 })));
     }
     if (page < pageCount - 1) {
-      items.push(nextItem('Ещё значения', page, pageCount, () => go({ center, view: 'values', valueKey: key, page: page + 1 })));
+      items.push(nextItem('Ещё значения', page, pageCount, () => go({ center, view: 'values', valueKey: key, returnTo, page: page + 1 })));
     }
   }
   const centerDot = document.createElement('div');

@@ -186,7 +186,86 @@ const COMMON_VALUES: Record<string, string[]> = {
   sidewalk: ['both', 'left', 'right', 'no', 'yes', 'separate'],
   lit: ['yes', 'no', '24/7', 'automatic'],
   incline: ['up', 'down', 'steep', '0%', '5%', '10%'],
+  // Остановки и их обустройство.
+  tactile_paving: ['yes', 'contrasted', 'partial', 'incorrect', 'primitive', 'no'],
+  shelter: ['yes', 'no'],
+  bench: ['yes', 'no'],
+  bin: ['yes', 'no'],
+  departures_board: ['yes', 'realtime', 'timetable', 'delay', 'no'],
+  wheelchair: ['yes', 'no', 'limited', 'designated'],
+  kerb: ['raised', 'lowered', 'flush', 'rolled', 'no'],
+  // Прочие частые теги (со свободным значением — вводятся вручную).
+  smoothness: ['excellent', 'good', 'intermediate', 'bad', 'very_bad', 'horrible'],
+  tracktype: ['grade1', 'grade2', 'grade3', 'grade4', 'grade5'],
+  foot: ['yes', 'no', 'designated', 'permissive'],
+  bicycle: ['yes', 'no', 'designated', 'permissive'],
+  'building:levels': ['1', '2', '3', '4', '5', '9', '12', '16', '25'],
+  name: [],
+  ref: [],
+  operator: [],
+  network: [],
+  'addr:housenumber': [],
+  'addr:street': [],
+  description: [],
 };
+
+/** Русские названия распространённых значений тегов (для лепестков и превью). */
+const VALUE_NAMES: Record<string, Record<string, string>> = {
+  tactile_paving: { yes: 'есть', contrasted: 'контрастное', partial: 'частичное', incorrect: 'неправильное', primitive: 'примитивное', no: 'нет' },
+  shelter: { yes: 'есть', no: 'нет' },
+  bench: { yes: 'есть', no: 'нет' },
+  bin: { yes: 'есть', no: 'нет' },
+  departures_board: { yes: 'есть', realtime: 'реальное время', timetable: 'расписание', delay: 'задержки', no: 'нет' },
+  wheelchair: { yes: 'доступно', no: 'недоступно', limited: 'ограниченно', designated: 'оборудовано' },
+  kerb: { raised: 'высокий', lowered: 'опущенный', flush: 'заподлицо', rolled: 'скошенный', no: 'нет' },
+  surface: { asphalt: 'асфальт', paving_stones: 'плитка', concrete: 'бетон', gravel: 'гравий', dirt: 'грунт', grass: 'трава', cobblestone: 'брусчатка', wood: 'дерево', sand: 'песок', ground: 'земля' },
+  lit: { yes: 'есть', no: 'нет', '24/7': 'круглосуточно', automatic: 'автоматическое' },
+  crossing: { zebra: 'зебра', unmarked: 'без разметки', traffic_signals: 'со светофором', marked: 'с разметкой' },
+  'crossing:markings': { zebra: 'зебра', none: 'нет', dots: 'точки', ladder: 'лестница', 'ladder:skewed': 'косая лестница', dashes: 'штрихи', give_way: 'уступить дорогу', surface: 'по покрытию' },
+  'crossing:signals': { yes: 'есть', no: 'нет' },
+  smoothness: { excellent: 'отличная', good: 'хорошая', intermediate: 'средняя', bad: 'плохая', very_bad: 'очень плохая', horrible: 'ужасная' },
+  foot: { yes: 'можно', no: 'нельзя', designated: 'выделено', permissive: 'разрешено' },
+  bicycle: { yes: 'можно', no: 'нельзя', designated: 'выделено', permissive: 'разрешено' },
+  oneway: { yes: 'одностороннее', no: 'двустороннее', '-1': 'против направления' },
+  direction: { forward: 'вперёд', backward: 'назад', both: 'в обе стороны' },
+  incline: { up: 'вверх', down: 'вниз', steep: 'крутой' },
+  sidewalk: { both: 'с двух сторон', left: 'слева', right: 'справа', no: 'нет', yes: 'есть', separate: 'отдельный' },
+};
+
+/** Человекочитаемые названия ключей тегов (для «Добавить тег» и превью). */
+const KEY_LABELS: Record<string, string> = {
+  tactile_paving: 'Тактильное покрытие', shelter: 'Навес / укрытие', bench: 'Скамейка', bin: 'Урна',
+  lit: 'Освещение', departures_board: 'Табло', wheelchair: 'Доступность (коляска)', kerb: 'Бордюр',
+  name: 'Название', ref: 'Номер / код', operator: 'Оператор', network: 'Сеть',
+  surface: 'Покрытие', smoothness: 'Ровность', tracktype: 'Тип покрытия', maxspeed: 'Ограничение скорости',
+  lanes: 'Полос', oneway: 'Одностороннее', sidewalk: 'Тротуар', incline: 'Уклон', foot: 'Пешеходы', bicycle: 'Велосипед',
+  'addr:housenumber': 'Номер дома', 'addr:street': 'Улица', 'building:levels': 'Этажей',
+  crossing: 'Переход', 'crossing:markings': 'Разметка перехода', 'crossing:signals': 'Светофор на переходе',
+  traffic_calming: 'Успокоение движения', traffic_signals: 'Светофор', traffic_sign: 'Дорожный знак',
+  highway: 'Дорога / тип', natural: 'Природа', landuse: 'Землепользование', building: 'Здание', leisure: 'Досуг',
+  barrier: 'Преграда', amenity: 'Благоустройство', public_transport: 'Общественный транспорт',
+  waterway: 'Водный объект', railway: 'Железная дорога', direction: 'Направление', description: 'Описание',
+};
+
+export function labelForKey(key: string): string {
+  return KEY_LABELS[key] ?? key;
+}
+
+/** Какие теги можно добавить к объекту данной геометрии (популярные, которых ещё нет на объекте). */
+const ADDABLE_TAGS: Record<GeomKind, string[]> = {
+  point: ['tactile_paving', 'shelter', 'bench', 'bin', 'lit', 'departures_board', 'wheelchair', 'kerb', 'name', 'ref', 'operator', 'surface', 'description'],
+  line: ['surface', 'smoothness', 'tracktype', 'lit', 'name', 'sidewalk', 'lanes', 'oneway', 'maxspeed', 'foot', 'bicycle', 'incline', 'wheelchair', 'description'],
+  area: ['name', 'building:levels', 'addr:housenumber', 'addr:street', 'surface', 'lit', 'wheelchair', 'description'],
+};
+
+export function addableTagsFor(geom: GeomKind, existing: Record<string, string>): Array<{ key: string; label: string; icon: string }> {
+  const out: Array<{ key: string; label: string; icon: string }> = [];
+  for (const key of ADDABLE_TAGS[geom]) {
+    if (key in existing) continue;
+    out.push({ key, label: labelForKey(key), icon: iconForTagKey(key) });
+  }
+  return out;
+}
 const VALUE_LABELS: Record<string, string> = {
   'crossing:markings': 'разметка', 'crossing:signals': 'со светофором', crossing: 'переход',
   traffic_calming: 'успокоение движения', direction: 'направление', maxspeed: 'ограничение скорости, км/ч',
@@ -195,6 +274,8 @@ const VALUE_LABELS: Record<string, string> = {
   barrier: 'преграда', amenity: 'благоустройство', public_transport: 'общественный транспорт',
   waterway: 'водный объект', railway: 'железная дорога', traffic_sign: 'дорожный знак',
   sidewalk: 'тротуар', lit: 'освещение', incline: 'уклон', highway: 'дорога',
+  tactile_paving: 'тактильное покрытие', shelter: 'навес', bench: 'скамейка', bin: 'урна', departures_board: 'табло',
+  wheelchair: 'доступность', kerb: 'бордюр', smoothness: 'ровность', tracktype: 'тип покрытия', foot: 'пешеходы', bicycle: 'велосипед',
 };
 
 /** Значения тега key из пресетов той же геометрии + популярные значения OSM + текущее значение. */
@@ -211,9 +292,10 @@ export function tagValuesFor(geom: GeomKind, key: string, current: string): Arra
     // Для highway у площадей нет смысла в списке дорожных типов.
     if (key === 'highway' && geom !== 'point' && !['residential', 'footway', 'service', 'track', 'path', 'cycleway', 'steps', 'pedestrian', 'living_street', 'unclassified', 'tertiary', 'secondary', 'primary'].includes(value)) continue;
     if (key === 'railway' && geom !== 'line' && !['platform', 'level_crossing', 'crossing', 'tram', 'rail', 'subway'].includes(value)) continue;
-    map.set(value, { value, label: (VALUE_LABELS[key] ? VALUE_LABELS[key] + ': ' : '') + value, tags: {} });
+    const ru = VALUE_NAMES[key]?.[value];
+    map.set(value, { value, label: ru ?? ((VALUE_LABELS[key] ? VALUE_LABELS[key] + ': ' : '') + value), tags: {} });
   }
-  if (current && !map.has(current)) map.set(current, { value: current, label: current, tags: {} });
+  if (current && !map.has(current)) map.set(current, { value: current, label: VALUE_NAMES[key]?.[current] ?? current, tags: {} });
   return [...map.values()];
 }
 
@@ -240,6 +322,19 @@ const TAG_ICONS: Record<string, string> = {
   surface: '🪨',
   lanes: '🛣️',
   oneway: '➡️',
+  tactile_paving: '🦯',
+  shelter: '🛖',
+  bench: '🪑',
+  bin: '🗑️',
+  departures_board: '📟',
+  wheelchair: '♿',
+  kerb: '🧱',
+  smoothness: '🪨',
+  'building:levels': '🏢',
+  ref: '🔢',
+  operator: '🏢',
+  network: '🕸️',
+  description: '📝',
 };
 
 export function iconForTagKey(key: string): string {
@@ -249,6 +344,14 @@ export function iconForTagKey(key: string): string {
 }
 
 export function iconForTagValue(key: string, value: string): string {
+  if (key === 'tactile_paving') return value === 'yes' ? '🦯' : value === 'contrasted' ? '🟡' : value === 'partial' ? '◐' : value === 'incorrect' ? '❌' : value === 'primitive' ? '▫️' : '🚫';
+  if (key === 'shelter') return value === 'yes' ? '🛖' : '🚫';
+  if (key === 'bench') return value === 'yes' ? '🪑' : '🚫';
+  if (key === 'bin') return value === 'yes' ? '🗑️' : '🚫';
+  if (key === 'departures_board') return value === 'no' ? '🚫' : value === 'timetable' ? '📋' : value === 'delay' ? '⏱️' : '📟';
+  if (key === 'wheelchair') return value === 'yes' ? '♿' : value === 'no' ? '🚫' : value === 'limited' ? '◐' : '♿';
+  if (key === 'kerb') return value === 'raised' ? '⬆️' : value === 'no' ? '🚫' : '⬇️';
+  if (key === 'smoothness') return '🪨';
   if (key === 'direction') return value === 'forward' ? '➡️' : value === 'backward' ? '⬅️' : '↔️';
   if (key === 'oneway') return value === 'yes' ? '➡️' : value === '-1' ? '⬅️' : '↔️';
   if (key === 'surface') return value === 'asphalt' ? '⬛' : value === 'paving_stones' ? '🧱' : value === 'gravel' ? '🪨' : value === 'grass' ? '🌱' : value === 'wood' ? '🪵' : '🪨';
