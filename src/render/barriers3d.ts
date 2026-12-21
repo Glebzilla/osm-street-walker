@@ -186,8 +186,9 @@ export class Barriers3DLayer implements CustomLayerInterface {
 
   /** Перестроить заборы/стены, если данные изменились. */
   setBarriers(data: BarrierData): void {
-    if (data.signature === this.signature) return;
-    this.signature = data.signature;
+    // Только заборы/стены и ворота: препятствия остановок в меши заборов не входят.
+    if (data.renderSignature === this.signature) return;
+    this.signature = data.renderSignature;
     this.clearMeshes();
     this.boxes = new BoxBatch(false);
     this.bricks = new BoxBatch(true);

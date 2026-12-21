@@ -159,6 +159,95 @@ function towardRoad(platform: AmenityPlatform, segments: Array<{ a: LonLat; b: L
   return { dx: bestX / len, dz: bestZ / len };
 }
 
+/** Отрезок-препятствие остановки в lon/lat (для столкновений). */
+export interface StopObstacleSegment {
+  a: LonLat;
+  b: LonLat;
+  /** Можно ли перепрыгнуть пробелом (скамейка, урна — да; стены/столбы/люди — нет). */
+  vaultable: boolean;
+}
+
+/**
+ * Препятствия остановок ровно по тем местам, где нарисованы 3D-элементы:
+ * задняя и боковые стенки навеса (вход спереди открыт), скамейка, урна, стойка табло, столб фонаря
+ * и стоящие человечки. Ориентация — та же, что в buildPlatform (с учётом реального поворота модели).
+ */
+export function collectStopObstacles(platforms: AmenityPlatform[], data: OsmData): StopObstacleSegment[] {
+  const out: StopObstacleSegment[] = [];
+  if (platforms.length === 0) return out;
+  const segments = collectRoadSegments(data);
+  const MAX = 260;
+  for (const platform of platforms) {
+    if (out.length >= MAX) break;
+    let vec = towardRoad(platform, segments);
+    if (platform.pairedStop) {
+      const kx = 111320 * Math.cos((platform.lat * Math.PI) / 180);
+      const ky = 110540;
+      const dx = (platform.pairedStop.lon - platform.lon) * kx;
+      const dz = (platform.pairedStop.lat - platform.lat) * ky;
+      const len = Math.hypot(dx, dz);
+      if (len > 0.05) vec = { dx: dx / len, dz: dz / len };
+    }
+    // Как рендерится модель (Rx(PI/2)·Ry(theta), theta = atan2(dx, dz)):
+    // локальный +X → (dz, dx), локальный +Z → (dx, −dz) в метрах (восток, север).
+    const cosT = vec.dz, sinT = vec.dx;
+    const kx = 111320 * Math.cos((platform.lat * Math.PI) / 180);
+    const ky = 110540;
+    const pt = (lx: number, lz: number): LonLat => [
+      platform.lon + (lx * cosT + lz * sinT) / kx,
+      platform.lat + (lx * sinT - lz * cosT) / ky,
+    ];
+    const seg = (ax: number, az: number, bx: number, bz: number, vaultable: boolean): void => {
+      if (out.length >= MAX) return;
+      out.push({ a: pt(ax, az), b: pt(bx, bz), vaultable });
+    };
+    const rect = (x0: number, z0: number, x1: number, z1: number, vaultable: boolean): void => {
+      seg(x0, z0, x1, z0, vaultable);
+      seg(x1, z0, x1, z1, vaultable);
+      seg(x1, z1, x0, z1, vaultable);
+      seg(x0, z1, x0, z0, vaultable);
+    };
+    const tags = platform.tags;
+    const hasBin = tags.bin === 'yes' || tags.waste_basket === 'yes';
+    const board = boardValue(tags);
+    // Навес: задняя стенка (-3.07) и боковые (-0.9…-3.07); спереди открыт — внутрь можно зайти сбоку от скамейки.
+    if (tags.shelter === 'yes' || tags.shelter === 'shelter' || tags.amenity === 'shelter') {
+      seg(-2.25, -3.07, 2.25, -3.07, false);
+      seg(-2.22, -3.07, -2.22, -0.9, false);
+      seg(2.22, -3.07, 2.22, -0.9, false);
+    }
+    // Скамейка (низкая — перепрыгивается пробелом).
+    if (tags.bench === 'yes') rect(-1.55, -1.15, 1.55, -0.34, true);
+    // Урна (низкая — перепрыгивается).
+    if (hasBin) rect(2.49, -0.34, 3.41, 0.64, true);
+    // Стойка табло.
+    if (board) rect(-3.14, 0.16, -2.86, 0.44, false);
+    // Столб фонаря.
+    if (tags.lit === 'yes') rect(2.88, 0.63, 3.12, 0.87, false);
+    // Стоящие человечки — те же позиции, что в buildPlatform (тот же seed).
+    const seed = hashString(platform.key + '|' + platform.lon.toFixed(6) + ',' + platform.lat.toFixed(6));
+    const amenity = hasAmenity(tags);
+    let frontZ = 0.45;
+    if (hasBin) frontZ = Math.max(frontZ, 0.64);
+    if (tags.lit === 'yes') frontZ = Math.max(frontZ, 0.86);
+    if (board) frontZ = Math.max(frontZ, 0.46);
+    const peopleCount = amenity ? 1 + (seed % 3) : 1;
+    const baseZ = amenity ? Math.max(0.55, frontZ + 0.55) : 0.35;
+    const slots: Array<[number, number]> = peopleCount === 1
+      ? [[0.1, 0]]
+      : peopleCount === 2
+        ? [[-0.65, 0], [0.6, 0.12]]
+        : [[-1.15, 0.1], [0.05, 0], [1.15, 0.14]];
+    for (let i = 0; i < peopleCount; i++) {
+      const jitter = (((seed >>> (8 + i * 3)) % 21) - 10) / 100;
+      const [sx, sz] = slots[i];
+      const px = sx + jitter, pz = baseZ + sz + Math.abs(jitter) * 0.6;
+      rect(px - 0.19, pz - 0.19, px + 0.19, pz + 0.19, false);
+    }
+  }
+  return out;
+}
+
 export class StopAmenities3DLayer implements CustomLayerInterface {
   readonly id = 'stop-amenities-3d';
   readonly type = 'custom' as const;

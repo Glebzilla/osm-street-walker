@@ -30,11 +30,23 @@ export interface BarrierGate {
   height: number;
 }
 
+/** Препятствие-отрезок (например, элементы остановок): только столкновения, не рисуется как забор. */
+export interface Obstacle {
+  ax: number; az: number;
+  bx: number; bz: number;
+  /** Можно ли перепрыгнуть пробелом (скамейка, урна — да; стены навеса, столбы, люди — нет). */
+  vaultable: boolean;
+}
+
 export interface BarrierData {
   pieces: BarrierPiece[];
   gates: BarrierGate[];
+  /** Препятствия остановок (навес, скамейка, урна, табло, фонарь, человечки) — только для столкновений. */
+  obstacles: Obstacle[];
   cells: Map<string, number[]>;
   cell: number;
+  /** Подпись для 3D-слоя заборов (только pieces + gates). */
+  renderSignature: string;
   signature: string;
 }
 
@@ -138,7 +150,7 @@ export function barrierStyleFor(tags: Record<string, string>): { style: BarrierS
 }
 
 function emptyData(): BarrierData {
-  return { pieces: [], gates: [], cells: new Map(), cell: 24, signature: '' };
+  return { pieces: [], gates: [], obstacles: [], cells: new Map(), cell: 24, renderSignature: '', signature: '' };
 }
 
 const EMPTY_BARRIERS: BarrierData = emptyData();
@@ -231,28 +243,12 @@ export function collectBarriers(data: OsmData): BarrierData {
   const out = emptyData();
   out.pieces = pieces;
   out.gates = gates;
-  // Сетка для быстрых запросов рядом с игроком.
-  const cell = out.cell;
-  for (let i = 0; i < pieces.length; i++) {
-    const p = pieces[i];
-    const x0 = Math.floor((Math.min(p.ax, p.bx) - 1.5) / cell);
-    const x1 = Math.floor((Math.max(p.ax, p.bx) + 1.5) / cell);
-    const z0 = Math.floor((Math.min(p.az, p.bz) - 1.5) / cell);
-    const z1 = Math.floor((Math.max(p.az, p.bz) + 1.5) / cell);
-    for (let cx = x0; cx <= x1; cx++) {
-      for (let cz = z0; cz <= z1; cz++) {
-        const key = cx + ',' + cz;
-        const list = out.cells.get(key);
-        if (list) list.push(i);
-        else out.cells.set(key, [i]);
-      }
-    }
-  }
-  out.signature = pieces.map((p) =>
+  out.renderSignature = pieces.map((p) =>
     p.style + p.height.toFixed(2) + ':' + p.ax.toFixed(2) + ',' + p.az.toFixed(2) + ',' + p.bx.toFixed(2) + ',' + p.bz.toFixed(2),
   ).join(';') + '#' + gates.map((g) =>
     g.kind + g.style + g.half.toFixed(2) + g.height.toFixed(2) + ':' + g.x.toFixed(2) + ',' + g.z.toFixed(2) + ',' + g.dx.toFixed(3) + ',' + g.dz.toFixed(3),
   ).join(';');
+  rebuildBarrierIndex(out);
   return out;
 }
 
@@ -278,35 +274,79 @@ export function segsIntersect(ax: number, az: number, bx: number, bz: number, cx
   return false;
 }
 
-function boxPieces(data: BarrierData, minX: number, minZ: number, maxX: number, maxZ: number): BarrierPiece[] {
+/** Пересобирает пространственный индекс столкновений: куски заборов/стен + препятствия остановок. */
+export function rebuildBarrierIndex(data: BarrierData): void {
+  data.cells = new Map();
+  const cell = data.cell || 24;
+  const add = (i: number, ax: number, az: number, bx: number, bz: number): void => {
+    const x0 = Math.floor((Math.min(ax, bx) - 1.5) / cell);
+    const x1 = Math.floor((Math.max(ax, bx) + 1.5) / cell);
+    const z0 = Math.floor((Math.min(az, bz) - 1.5) / cell);
+    const z1 = Math.floor((Math.max(az, bz) + 1.5) / cell);
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cz = z0; cz <= z1; cz++) {
+        const key = cx + ',' + cz;
+        const list = data.cells.get(key);
+        if (list) list.push(i);
+        else data.cells.set(key, [i]);
+      }
+    }
+  };
+  for (let i = 0; i < data.pieces.length; i++) {
+    const p = data.pieces[i];
+    add(i, p.ax, p.az, p.bx, p.bz);
+  }
+  for (let i = 0; i < data.obstacles.length; i++) {
+    const o = data.obstacles[i];
+    add(data.pieces.length + i, o.ax, o.az, o.bx, o.bz);
+  }
+  data.signature = data.renderSignature + '#' + data.obstacles.map((o) =>
+    o.ax.toFixed(2) + ',' + o.az.toFixed(2) + ',' + o.bx.toFixed(2) + ',' + o.bz.toFixed(2) + (o.vaultable ? 'v' : '-'),
+  ).join(';');
+}
+
+interface Collider { ax: number; az: number; bx: number; bz: number; index: number; }
+
+function boxColliders(data: BarrierData, minX: number, minZ: number, maxX: number, maxZ: number): Collider[] {
   const cell = data.cell;
   const x0 = Math.floor(minX / cell), x1 = Math.floor(maxX / cell);
   const z0 = Math.floor(minZ / cell), z1 = Math.floor(maxZ / cell);
   const seen = new Set<number>();
-  const out: BarrierPiece[] = [];
+  const out: Collider[] = [];
+  const add = (index: number): void => {
+    if (seen.has(index)) return;
+    seen.add(index);
+    if (index < data.pieces.length) {
+      const p = data.pieces[index];
+      out.push({ ax: p.ax, az: p.az, bx: p.bx, bz: p.bz, index });
+    } else {
+      const o = data.obstacles[index - data.pieces.length];
+      if (o) out.push({ ax: o.ax, az: o.az, bx: o.bx, bz: o.bz, index });
+    }
+  };
   for (let cx = x0; cx <= x1; cx++) {
     for (let cz = z0; cz <= z1; cz++) {
       const list = data.cells.get(cx + ',' + cz);
       if (!list) continue;
-      for (const idx of list) {
-        if (seen.has(idx)) continue;
-        seen.add(idx);
-        out.push(data.pieces[idx]);
-      }
+      for (const idx of list) add(idx);
     }
   }
   return out;
 }
 
+function hasColliders(data: BarrierData | null): data is BarrierData {
+  return !!data && (data.pieces.length > 0 || data.obstacles.length > 0);
+}
+
 export interface MoveResult { x: number; z: number; blocked: boolean; }
 
 /**
- * Двигает точку из P в Q с учётом заборов/стен (радиус игрока radius): нельзя проходить сквозь,
- * можно скользить вдоль. Проёмы ворот и калиток — это уже вырезанные куски, они свободны.
+ * Двигает точку из P в Q с учётом заборов/стен и препятствий остановок (радиус игрока radius):
+ * нельзя проходить сквозь, можно скользить вдоль. Проёмы ворот и калиток — уже вырезанные куски.
  */
 export function resolveBarrierMove(data: BarrierData | null, px: number, pz: number, qx: number, qz: number, radius = 0.32): MoveResult {
-  if (!data || data.pieces.length === 0) return { x: qx, z: qz, blocked: false };
-  const near = boxPieces(data, Math.min(px, qx) - radius - 0.2, Math.min(pz, qz) - radius - 0.2, Math.max(px, qx) + radius + 0.2, Math.max(pz, qz) + radius + 0.2);
+  if (!hasColliders(data)) return { x: qx, z: qz, blocked: false };
+  const near = boxColliders(data, Math.min(px, qx) - radius - 0.2, Math.min(pz, qz) - radius - 0.2, Math.max(px, qx) + radius + 0.2, Math.max(pz, qz) + radius + 0.2);
   if (near.length === 0) return { x: qx, z: qz, blocked: false };
   const blocked = (ax: number, az: number, bx: number, bz: number): boolean => {
     for (const s of near) {
@@ -323,26 +363,30 @@ export function resolveBarrierMove(data: BarrierData | null, px: number, pz: num
   return { x: px, z: pz, blocked: true };
 }
 
-/** Ближайший кусок преграды к точке (для перелезания через пробел). */
-export function nearestBarrierForVault(data: BarrierData | null, x: number, z: number, maxDist: number): { piece: BarrierPiece; t: number; dist: number } | null {
-  if (!data || data.pieces.length === 0) return null;
-  const near = boxPieces(data, x - maxDist - 0.5, z - maxDist - 0.5, x + maxDist + 0.5, z + maxDist + 0.5);
-  let best: { piece: BarrierPiece; t: number; dist: number } | null = null;
-  for (const piece of near) {
-    const dx = piece.bx - piece.ax, dz = piece.bz - piece.az;
+/** Ближайшая преграда, через которую можно перелезть (заборы/стены и низкие препятствия вроде скамейки/урны). */
+export function nearestBarrierForVault(data: BarrierData | null, x: number, z: number, maxDist: number): { piece: { ax: number; az: number; bx: number; bz: number }; t: number; dist: number } | null {
+  if (!hasColliders(data)) return null;
+  const near = boxColliders(data, x - maxDist - 0.5, z - maxDist - 0.5, x + maxDist + 0.5, z + maxDist + 0.5);
+  let best: { piece: { ax: number; az: number; bx: number; bz: number }; t: number; dist: number } | null = null;
+  for (const s of near) {
+    if (s.index >= data.pieces.length) {
+      const o = data.obstacles[s.index - data.pieces.length];
+      if (!o || !o.vaultable) continue;
+    }
+    const dx = s.bx - s.ax, dz = s.bz - s.az;
     const l2 = dx * dx + dz * dz;
-    const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((x - piece.ax) * dx + (z - piece.az) * dz) / l2)) : 0;
-    const d = Math.hypot(x - (piece.ax + dx * t), z - (piece.az + dz * t));
-    if (d <= maxDist && (!best || d < best.dist)) best = { piece, t, dist: d };
+    const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((x - s.ax) * dx + (z - s.az) * dz) / l2)) : 0;
+    const d = Math.hypot(x - (s.ax + dx * t), z - (s.az + dz * t));
+    if (d <= maxDist && (!best || d < best.dist)) best = { piece: { ax: s.ax, az: s.az, bx: s.bx, bz: s.bz }, t, dist: d };
   }
   return best;
 }
 
-/** Минимальное расстояние от точки до любой преграды (для проверки места приземления после перелезания). */
+/** Минимальное расстояние от точки до любой преграды/препятствия (для проверки места приземления после перелезания). */
 export function distanceToBarriers(data: BarrierData | null, x: number, z: number, radius: number): number {
-  if (!data || data.pieces.length === 0) return Infinity;
+  if (!hasColliders(data)) return Infinity;
   let best = Infinity;
-  for (const s of boxPieces(data, x - radius, z - radius, x + radius, z + radius)) {
+  for (const s of boxColliders(data, x - radius, z - radius, x + radius, z + radius)) {
     best = Math.min(best, pointSegDist(x, z, s.ax, s.az, s.bx, s.bz));
   }
   return best;

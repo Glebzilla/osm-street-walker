@@ -7,11 +7,11 @@ import { CharacterLayer, DEFAULT_CHARACTER, type CharacterConfig } from './chara
 import { fetchBBox } from './osm/api';
 import { Signals3DLayer } from './render/signals3d';
 import { TrafficLights3DLayer } from './render/lights3d';
-import { StopAmenities3DLayer, type AmenityPlatform } from './render/amenities3d';
+import { StopAmenities3DLayer, collectStopObstacles, type AmenityPlatform } from './render/amenities3d';
 import { Xmas3DLayer } from './render/xmas3d';
 import { Barriers3DLayer } from './render/barriers3d';
 import {
-  collectBarriers, resolveBarrierMove, nearestBarrierForVault, distanceToBarriers, toPlanar, fromPlanar,
+  collectBarriers, rebuildBarrierIndex, resolveBarrierMove, nearestBarrierForVault, distanceToBarriers, toPlanar, fromPlanar,
   type BarrierData,
 } from './render/barriers';
 import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
@@ -457,8 +457,16 @@ function refreshSignals(): void {
   signalsLayer.setData(liveData);
   trafficLights3d.setLights(signalsLayer.getLights());
   xmas3d.setData(liveData);
-  stops3d.setData(liveData, collectPlatforms(liveData));
+  const platforms = collectPlatforms(liveData);
+  stops3d.setData(liveData, platforms);
   barrierData = collectBarriers(liveData);
+  // Остановки вещественны: навес (стенки/стойки), скамейка, урна, табло, фонарь и стоящие человечки — препятствия.
+  barrierData.obstacles = collectStopObstacles(platforms, liveData).map((o) => {
+    const [ax, az] = toPlanar(o.a[0], o.a[1]);
+    const [bx, bz] = toPlanar(o.b[0], o.b[1]);
+    return { ax, az, bx, bz, vaultable: o.vaultable };
+  });
+  rebuildBarrierIndex(barrierData);
   barriers3d.setBarriers(barrierData);
 }
 /**
