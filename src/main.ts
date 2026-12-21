@@ -32,7 +32,7 @@ const MAX_SPEED_KMH = 100;
 const BASE_SPEED = MAX_SPEED_KMH / 3.6 / 12; // м/с при ×1 (≈ 2.315)
 // Свободная камера вокруг человечка: yaw/pitch крутятся мышью, зум — колесом.
 const CAM_PITCH_DEFAULT = 62;
-const CAM_PITCH_MIN = 28;
+const CAM_PITCH_MIN = 10; // можно опустить камеру почти до уровня улицы (чуть выше горизонта)
 const CAM_PITCH_MAX = 82;
 const CAM_AHEAD_M = 3.6;
 const ORBIT_DEG_PER_PX = 0.28; // поворот камеры на пиксель перетаскивания по горизонтали
@@ -1834,10 +1834,10 @@ window.addEventListener('mousemove', (event) => {
     }
   }
   if (pointerDown.orbit && !pointerDown.dragging && (pointerDown.moved || pointerDown.button === 2)) {
-    // Свободная камера как обзор мышью в играх (инвертировано относительно «хватания» карты):
-    // ведём мышь вправо — камера смотрит правее, вниз — наклоняется ниже.
+    // Свободная камера, инвертированная по обеим осям: ведём мышь вправо — камера смотрит правее,
+    // вниз — камера опускается ниже (к горизонту), вверх — поднимается и смотрит сверху.
     cam.yaw = (cam.yaw + dx * ORBIT_DEG_PER_PX + 3600) % 360;
-    cam.pitch = Math.max(CAM_PITCH_MIN, Math.min(CAM_PITCH_MAX, cam.pitch + dy * PITCH_DEG_PER_PX));
+    cam.pitch = Math.max(CAM_PITCH_MIN, Math.min(CAM_PITCH_MAX, cam.pitch - dy * PITCH_DEG_PER_PX));
     updateCamera();
     updateAimFromPointer();
   }
