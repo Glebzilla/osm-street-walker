@@ -49,7 +49,12 @@ export class CharacterLayer implements CustomLayerInterface {
   private headingRad = 0;
   private walkPhase = 0;
   private moving = 0;
+  private jumpHeight = 0;
+  private airborne = 0;
   private mats: THREE.Material[] = [];
+  /** Маленький кружочек тени на земле под человечком. */
+  private shadow: THREE.Mesh;
+  private shadowMat: THREE.MeshBasicMaterial;
 
   constructor(config: CharacterConfig = DEFAULT_CHARACTER) {
     this.camera.matrixAutoUpdate = false;
@@ -67,6 +72,13 @@ export class CharacterLayer implements CustomLayerInterface {
     const fill = new THREE.DirectionalLight(0xffffff, 1.4);
     fill.position.set(-0.5, 0.5, -1);
     this.scene.add(fill);
+    // Тень: плоский тёмный круг на земле (в плоскости XY меркатора), не пишет глубину.
+    // DoubleSide: в проекции кастомного слоя круг виден с обратной стороны, поэтому рисуем обе.
+    this.shadowMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide });
+    this.shadow = new THREE.Mesh(new THREE.CircleGeometry(1, 28), this.shadowMat);
+    this.shadow.renderOrder = 5;
+    this.shadow.frustumCulled = false;
+    this.scene.add(this.shadow);
     this.buildModel(config);
   }
 
@@ -165,23 +177,31 @@ export class CharacterLayer implements CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
-  setPose(lon: number, lat: number, headingRad: number, walkPhase: number, moving: boolean): void {
+  setPose(lon: number, lat: number, headingRad: number, walkPhase: number, moving: boolean, jumpHeight = 0, grounded = true): void {
     this.merc = MercatorCoordinate.fromLngLat([lon, lat], 0);
     this.headingRad = headingRad;
     this.walkPhase = walkPhase;
     this.moving = moving ? 1 : 0;
+    this.jumpHeight = Math.max(0, jumpHeight);
+    // Плавный переход к «воздушной» позе и обратно.
+    this.airborne += ((grounded ? 0 : 1) - this.airborne) * 0.28;
     // Модель построена лицом в +Z; после rotateX(PI/2) +Z уходит на юг, поэтому доворачиваем на PI,
     // чтобы человечек смотрел по ходу движения, а камера видела его со спины.
     this.local.rotation.y = Math.PI - headingRad;
-    const swing = Math.sin(walkPhase) * 0.72 * this.moving;
-    const idle = Math.sin(walkPhase * 0.35) * 0.04 * (1 - this.moving);
-    this.legL.rotation.x = swing + idle;
-    this.legR.rotation.x = -swing - idle;
-    this.armL.rotation.x = -swing * 0.9 - idle;
-    this.armR.rotation.x = swing * 0.9 + idle;
-    this.body.position.y = this.moving ? Math.abs(Math.sin(walkPhase)) * 0.05 : 0;
+    const air = this.airborne;
+    const ground = 1 - air;
+    const swing = Math.sin(walkPhase) * 0.72 * this.moving * ground;
+    const idle = Math.sin(walkPhase * 0.35) * 0.04 * (1 - this.moving) * ground;
+    // В воздухе: ноги разведены (одна вперёд, другая назад), руки раскинуты в стороны.
+    this.legL.rotation.x = swing + idle - 0.55 * air;
+    this.legR.rotation.x = -swing - idle + 0.45 * air;
+    this.armL.rotation.x = (-swing * 0.9 - idle) * ground - 0.4 * air;
+    this.armR.rotation.x = (swing * 0.9 + idle) * ground - 0.4 * air;
+    this.armL.rotation.z = -0.8 * air;
+    this.armR.rotation.z = 0.8 * air;
+    this.body.position.y = (this.moving ? Math.abs(Math.sin(walkPhase)) * 0.05 : 0) * ground;
     // Корпус чуть наклоняется вперёд при беге.
-    this.body.rotation.x = this.moving * 0.12;
+    this.body.rotation.x = this.moving * 0.12 * ground + 0.06 * air;
   }
 
   onAdd(map: MapLibreMap, gl: WebGLRenderingContext | WebGL2RenderingContext): void {
@@ -209,7 +229,12 @@ export class CharacterLayer implements CustomLayerInterface {
     this.origin = MercatorCoordinate.fromLngLat([center.lng, center.lat], 0);
     const unit = this.merc.meterInMercatorCoordinateUnits();
     this.model.scale.setScalar(unit * CHARACTER_HEIGHT_SCALE);
-    this.outer.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, 0.6 * unit);
+    // Прыжок: поднимаем человечка над землёй, тень остаётся на земле и чуть бледнеет.
+    this.outer.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, (0.6 + this.jumpHeight) * unit);
+    const shadowRadius = 0.75 * unit;
+    this.shadow.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, 0.22 * unit);
+    this.shadow.scale.set(shadowRadius, shadowRadius, 1);
+    this.shadowMat.opacity = 0.5 * Math.max(0.3, 1 - this.jumpHeight / 5);
     const projection = new THREE.Matrix4().fromArray(options.defaultProjectionData.mainMatrix);
     const translation = new THREE.Matrix4().makeTranslation(this.origin.x, this.origin.y, this.origin.z);
     const viewProjection = projection.multiply(translation);

@@ -25,8 +25,26 @@ const initialLat = rawLat !== null && rawLat.trim() !== '' ? Number(rawLat) : Na
 const startLon = Number.isFinite(initialLon) && Math.abs(initialLon) <= 180 ? initialLon : DEFAULT_CENTER[0];
 const startLat = Number.isFinite(initialLat) && Math.abs(initialLat) <= 85 ? initialLat : DEFAULT_CENTER[1];
 const AIM_MAX_M = 18;
-const TURN_SPEED = 95; // градусов в секунду
 const BASE_SPEED = 2.3; // м/с при ×1
+// Свободная камера вокруг человечка: yaw/pitch крутятся мышью, зум — колесом.
+const CAM_PITCH_DEFAULT = 62;
+const CAM_PITCH_MIN = 28;
+const CAM_PITCH_MAX = 82;
+const CAM_AHEAD_M = 4.4;
+const ORBIT_DEG_PER_PX = 0.28; // поворот камеры на пиксель перетаскивания по горизонтали
+const PITCH_DEG_PER_PX = 0.2; // наклон камеры на пиксель по вертикали
+// Прыжки и «распрыг» (bunny hop в духе Quake/CS): серия прыжков без паузы на земле разгоняет и поднимает выше.
+const GRAVITY = 20; // м/с²
+const JUMP_BASE_HEIGHT = 1.4; // высота обычного прыжка, м
+const JUMP_BASE_V = Math.sqrt(2 * GRAVITY * JUMP_BASE_HEIGHT); // начальная скорость прыжка, м/с
+const BHOP_WINDOW = 0.26; // с после приземления: успеть прыгнуть снова, чтобы серия продолжилась
+const BHOP_SPEED_GAIN = 0.07; // +7% горизонтальной скорости за каждый прыжок серии
+const BHOP_MAX_SPEED_MUL = 1.9; // потолок разгона относительно обычной скорости
+const BHOP_JUMP_GAIN = 0.045; // +4.5% начальной скорости прыжка за каждый прыжок серии
+const BHOP_MAX_CHAIN = 8; // максимум шагов серии (высота прыжка до ×1.36)
+const AIR_STRAFE_ACCEL = 6.5; // м/с² — подруливание стрейфом в воздухе
+const GROUND_ACCEL = 30; // м/с² — разгон на земле
+const GROUND_DECEL = 24; // м/с² — торможение на земле
 const AREA_HALF_LAT = 0.0018;
 const AREA_HALF_LON = 0.0030;
 const CHAR_KEY = 'osm-street-walker.character.v1';
@@ -64,8 +82,13 @@ const deletedWays = new Set<number>();
 let nextNodeId = -100001;
 let nextWayId = -10001;
 
-const player = { lon: startLon, lat: startLat, heading: 0 };
+const player = { lon: startLon, lat: startLat, heading: 0, vx: 0, vz: 0 };
+/** Камера: yaw — куда она смотрит (0 — север), pitch — наклон. Крутится только мышью, за персонажем не доворачивается. */
+const cam = { yaw: 0, pitch: CAM_PITCH_DEFAULT };
+/** Вертикальная физика и серия прыжков («распрыг»). */
+const motion = { z: 0, vy: 0, grounded: true, landAt: -1e9, lastJumpAt: -1e9, chain: 0 };
 const keys = new Set<string>();
+let spaceHeld = false;
 let speedMul = 2;
 let walkPhase = 0;
 
@@ -79,7 +102,17 @@ let draftPoints: LonLat[] = [];
 let grabbedNodeId: number | null = null;
 let grabOldPoint: LonLat | null = null;
 let grabSource: 'space' | 'mouse' | 'move' = 'space';
-let pointerDown: { x: number; y: number; nodeId: number | null; dragging: boolean } | null = null;
+interface PointerDownState {
+  /** Координаты нажатия (клиентские, px). */
+  startX: number; startY: number; lastX: number; lastY: number;
+  nodeId: number | null;
+  dragging: boolean;
+  /** Вращение камеры вокруг человечка. */
+  orbit: boolean;
+  moved: boolean;
+  button: number;
+}
+let pointerDown: PointerDownState | null = null;
 let pointerPx = { x: window.innerWidth / 2, y: window.innerHeight * 0.43 };
 let aimLon = startLon;
 let aimLat = startLat + 0.00004;
@@ -447,16 +480,20 @@ map.on('load', () => {
   updateSpeedButtons();
   renderHistory();
   renderSelectedPanel();
-  setStatus('WASD — идти, мышь — прицел, 1/2/3 — рисовать, пробел/клик — действие', false);
+  setStatus('WASD — идти (от камеры) · ПКМ или перетаскивание по пустому месту — вращать камеру · Пробел — прыжок (держи — распрыг) · 1/2/3 — рисовать', false);
 });
 
 // ── Камера и прицел ──────────────────────────────────────────────────────────
+/**
+ * Камера смотрит в собственную сторону cam.yaw и вращается вокруг человечка (центр карты — точка
+ * на CAM_AHEAD_M впереди него по направлению камеры). Человечек при этом не поворачивается:
+ * он разворачивается только когда идёт. Зум колеса не трогаем — map.jumpTo его сохраняет.
+ */
 function updateCamera(): void {
-  const rad = (player.heading * Math.PI) / 180;
-  const aheadM = 4.4;
-  const centerLon = player.lon + (Math.sin(rad) * aheadM) / metersPerLon(player.lat);
-  const centerLat = player.lat + (Math.cos(rad) * aheadM) / M_PER_LAT;
-  map.jumpTo({ center: [centerLon, centerLat], bearing: player.heading, pitch: 62 });
+  const rad = (cam.yaw * Math.PI) / 180;
+  const centerLon = player.lon + (Math.sin(rad) * CAM_AHEAD_M) / metersPerLon(player.lat);
+  const centerLat = player.lat + (Math.cos(rad) * CAM_AHEAD_M) / M_PER_LAT;
+  map.jumpTo({ center: [centerLon, centerLat], bearing: cam.yaw, pitch: cam.pitch });
   coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
 }
 function updateAimFromPointer(): void {
@@ -1492,9 +1529,45 @@ function closeCharacterModal(save: boolean): void {
   charModalEl.classList.add('hidden');
 }
 
-// ── Управление движением и цикл анимации ─────────────────────────────────────
+// ── Управление движением, прыжки и цикл анимации ────────────────────────────
 let lastFrame = performance.now();
 let lastAddressMove: LonLat = [player.lon, player.lat];
+let lastBhopStatusAt = 0;
+
+function groundSpeed(): number { return BASE_SPEED * speedMul; }
+function bhopSpeedCap(): number { return groundSpeed() * BHOP_MAX_SPEED_MUL; }
+
+/**
+ * Прыжок. Если с прошлого приземления прошло не больше BHOP_WINDOW, прыжок считается продолжением
+ * серии («распрыг»): скорость растёт на BHOP_SPEED_GAIN, а начальная скорость прыжка — на BHOP_JUMP_GAIN
+ * (то есть выше и длиннее каждый следующий прыжок). В воздухе скорость не тормозится трением земли.
+ */
+function tryJump(now: number): boolean {
+  if (!motion.grounded) return false;
+  if (now - motion.lastJumpAt < 100) return false;
+  const chained = now - motion.landAt <= BHOP_WINDOW * 1000;
+  if (chained) {
+    motion.chain = Math.min(BHOP_MAX_CHAIN, motion.chain + 1);
+    const sp = Math.hypot(player.vx, player.vz);
+    if (sp > 0.05) {
+      const target = Math.min(bhopSpeedCap(), sp * (1 + BHOP_SPEED_GAIN));
+      player.vx *= target / sp;
+      player.vz *= target / sp;
+    }
+  } else {
+    motion.chain = 0;
+  }
+  motion.vy = JUMP_BASE_V * (1 + BHOP_JUMP_GAIN * motion.chain);
+  motion.grounded = false;
+  motion.lastJumpAt = now;
+  if (motion.chain >= 1 && now - lastBhopStatusAt > 240) {
+    lastBhopStatusAt = now;
+    setStatus('🔥 Распрыг ×' + motion.chain + ' · скорость ' + Math.hypot(player.vx, player.vz).toFixed(1)
+      + ' м/с · прыжок выше (' + (1 + BHOP_JUMP_GAIN * motion.chain).toFixed(2) + '×)');
+  }
+  return true;
+}
+
 function frame(now: number): void {
   const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
   lastFrame = now;
@@ -1502,20 +1575,80 @@ function frame(now: number): void {
   const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement;
   let moving = false;
   if (!modalOpen && !typing) {
+    // WASD — движение относительно камеры: W — туда, куда смотрит камера, A/D — стрейф влево/вправо.
     const forward = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-    const turn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    if (turn !== 0) {
-      player.heading = (player.heading + turn * TURN_SPEED * dt + 360) % 360;
-      updateCamera();
+    const strafe = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+    const yawRad = (cam.yaw * Math.PI) / 180;
+    const fx = Math.sin(yawRad), fz = Math.cos(yawRad); // вперёд по камере (север = 0°, восток = 90°)
+    const rx = Math.cos(yawRad), rz = -Math.sin(yawRad); // вправо от камеры
+    let wishX = fx * forward + rx * strafe;
+    let wishZ = fz * forward + rz * strafe;
+    const wishLen = Math.hypot(wishX, wishZ);
+    if (wishLen > 0) { wishX /= wishLen; wishZ /= wishLen; }
+    const hasInput = wishLen > 0;
+
+    // Удержание пробела = автопрыжки (auto-bhop): как только приземлились — сразу следующий прыжок.
+    if (spaceHeld && motion.grounded && !drawGeom && grabbedNodeId === null) {
+      tryJump(now);
     }
-    if (forward !== 0) {
-      const dist = forward * BASE_SPEED * speedMul * dt;
-      const rad = (player.heading * Math.PI) / 180;
-      player.lon += (Math.sin(rad) * dist) / metersPerLon(player.lat);
-      player.lat += (Math.cos(rad) * dist) / M_PER_LAT;
-      moving = true;
-      walkPhase += dt * (7.5 + speedMul * 2.2);
-      updateCamera();
+
+    if (motion.grounded) {
+      // Серия распрыга сгорает, если не прыгнуть вовремя после приземления.
+      if (motion.chain > 0 && now - motion.landAt > BHOP_WINDOW * 1000) motion.chain = 0;
+      const maxSp = groundSpeed();
+      if (hasInput) {
+        const targetVx = wishX * maxSp, targetVz = wishZ * maxSp;
+        const ax = targetVx - player.vx, az = targetVz - player.vz;
+        const al = Math.hypot(ax, az);
+        const step = GROUND_ACCEL * dt;
+        if (al <= step) { player.vx = targetVx; player.vz = targetVz; }
+        else { player.vx += (ax / al) * step; player.vz += (az / al) * step; }
+      } else {
+        const sp = Math.hypot(player.vx, player.vz);
+        const dec = GROUND_DECEL * dt;
+        if (sp <= dec) { player.vx = 0; player.vz = 0; }
+        else { player.vx *= (sp - dec) / sp; player.vz *= (sp - dec) / sp; }
+      }
+    } else if (hasInput) {
+      // В воздухе: «воздушное» ускорение — стрейф подруливает и слегка разгоняет, вперёд/назад почти не влияют.
+      const accel = (strafe !== 0 ? AIR_STRAFE_ACCEL : AIR_STRAFE_ACCEL * 0.5) * dt;
+      player.vx += wishX * accel;
+      player.vz += wishZ * accel;
+      const sp = Math.hypot(player.vx, player.vz);
+      const cap = bhopSpeedCap();
+      if (sp > cap) { player.vx *= cap / sp; player.vz *= cap / sp; }
+    }
+
+    // Человечек поворачивается только при ходьбе (в сторону движения), а не от вращения камеры.
+    const speed = Math.hypot(player.vx, player.vz);
+    if (speed > 0.15) {
+      const targetHeading = (Math.atan2(player.vx, player.vz) * 180) / Math.PI;
+      const diff = ((targetHeading - player.heading + 540) % 360) - 180;
+      const maxTurn = 720 * dt;
+      if (Math.abs(diff) <= maxTurn) player.heading = (targetHeading + 360) % 360;
+      else player.heading = (player.heading + Math.sign(diff) * maxTurn + 360) % 360;
+    }
+
+    if (speed > 0.001) {
+      player.lon += (player.vx * dt) / metersPerLon(player.lat);
+      player.lat += (player.vz * dt) / M_PER_LAT;
+      moving = motion.grounded && speed > 0.5;
+      if (speed > 0.3) walkPhase += dt * (motion.grounded ? 7.5 + speedMul * 2.2 : 3.0);
+    }
+
+    // Вертикальная физика прыжка.
+    if (!motion.grounded) {
+      motion.z += motion.vy * dt;
+      motion.vy -= GRAVITY * dt;
+      if (motion.z <= 0) {
+        motion.z = 0;
+        motion.vy = 0;
+        motion.grounded = true;
+        motion.landAt = now;
+      }
+    }
+
+    if (speed > 0.3) {
       if (!lastLoadPoint || Math.hypot((player.lon - lastLoadPoint[0]) * metersPerLon(player.lat), (player.lat - lastLoadPoint[1]) * M_PER_LAT) > 120) {
         if (!loadingArea) void ensureAreaAround(player.lon, player.lat);
       }
@@ -1525,11 +1658,14 @@ function frame(now: number): void {
       }
     }
   } else {
+    spaceHeld = false;
     walkPhase += dt * 1.5;
   }
-  // прицел всегда привязан к курсору и не дальше AIM_MAX_M от человечка
+  // Камера всегда привязана к человечку и своей ориентации (если он идёт на камеру — видно лицо).
+  updateCamera();
+  // Прицел всегда привязан к курсору и не дальше AIM_MAX_M от человечка.
   updateAimFromPointer();
-  characterLayer.setPose(player.lon, player.lat, (player.heading * Math.PI) / 180, walkPhase, moving);
+  characterLayer.setPose(player.lon, player.lat, (player.heading * Math.PI) / 180, walkPhase, moving, motion.z, motion.grounded);
   coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
   map.triggerRepaint();
   requestAnimationFrame(frame);
@@ -1571,9 +1707,17 @@ window.addEventListener('keydown', (event) => {
     event.preventDefault();
     if (drawGeom) { addDraftPoint(); return; }
     if (grabbedNodeId !== null) { endGrab(); return; }
-    const node = nearestNodeToAim(5);
-    if (node) startGrab(node.id, 'space');
-    else setStatus('Рядом с прицелом нет точки (подойдите ближе или наведите прицел)', true);
+    // Выбранная точка рядом с прицелом: Пробел берёт её в руку (как и раньше).
+    if (selection && selection.kind === 'node') {
+      const selNode = data.nodes.get(selection.id);
+      if (selNode && !isNodeDeleted(selNode.id)) {
+        const d = Math.hypot((selNode.lon - aimLon) * metersPerLon(player.lat), (selNode.lat - aimLat) * M_PER_LAT);
+        if (d <= 5) { startGrab(selNode.id, 'space'); return; }
+      }
+    }
+    // Иначе Пробел — прыжок; удержание даёт серию прыжков подряд (распрыг).
+    spaceHeld = true;
+    tryJump(performance.now());
     return;
   }
   if (event.key === 'Enter') {
@@ -1592,35 +1736,69 @@ window.addEventListener('keydown', (event) => {
   if (key === 'm' || event.code === 'KeyM') { event.preventDefault(); moveSelectedByKey(); return; }
   if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); deleteSelected(); return; }
 });
-window.addEventListener('keyup', (event) => { keys.delete(event.code); });
-window.addEventListener('blur', () => keys.clear());
+window.addEventListener('keyup', (event) => {
+  keys.delete(event.code);
+  if (event.code === 'Space') spaceHeld = false;
+});
+window.addEventListener('blur', () => { keys.clear(); spaceHeld = false; });
 
 // ── Ввод: мышь / карта ───────────────────────────────────────────────────────
 const canvas = map.getCanvas();
+// Правой кнопкой вращаем камеру — системное меню браузера на карте не нужно.
+canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 map.on('mousemove', (event) => {
   pointerPx = { x: event.point.x, y: event.point.y };
   updateAimFromPointer();
-  if (pointerDown && pointerDown.nodeId !== null && !pointerDown.dragging) {
-    if (Math.hypot(event.point.x - pointerDown.x, event.point.y - pointerDown.y) > 5) {
-      pointerDown.dragging = true;
-      startGrab(pointerDown.nodeId, 'mouse');
-    }
-  }
 });
 map.on('mousedown', (event) => {
-  if (event.originalEvent.button !== 0) return;
   if (charModalEl.classList.contains('hidden') === false) return;
+  const button = event.originalEvent.button;
+  if (button !== 0 && button !== 2) return;
   pointerPx = { x: event.point.x, y: event.point.y };
   updateAimFromPointer();
-  const node = nearestNodeAtScreen(event.point.x, event.point.y, 12);
-  pointerDown = { x: event.point.x, y: event.point.y, nodeId: node ? node.id : null, dragging: false };
+  // ПКМ в любом месте или ЛКМ по пустому месту (после сдвига мыши) — вращение камеры вокруг человечка.
+  const node = button === 0 ? nearestNodeAtScreen(event.point.x, event.point.y, 12) : null;
+  pointerDown = {
+    startX: event.originalEvent.clientX, startY: event.originalEvent.clientY,
+    lastX: event.originalEvent.clientX, lastY: event.originalEvent.clientY,
+    nodeId: node ? node.id : null, dragging: false, orbit: button === 2, moved: false, button,
+  };
+  event.preventDefault();
+});
+window.addEventListener('mousemove', (event) => {
+  if (!pointerDown) return;
+  const dx = event.clientX - pointerDown.lastX;
+  const dy = event.clientY - pointerDown.lastY;
+  if (!pointerDown.moved && Math.hypot(event.clientX - pointerDown.startX, event.clientY - pointerDown.startY) > 5) {
+    pointerDown.moved = true;
+    if (pointerDown.button === 0 && pointerDown.nodeId !== null) {
+      // Зажатая ЛКМ на узле — тащим узел за прицелом.
+      pointerDown.dragging = true;
+      startGrab(pointerDown.nodeId, 'mouse');
+    } else if (!pointerDown.orbit) {
+      pointerDown.orbit = true;
+      canvas.style.cursor = 'grabbing';
+    }
+  }
+  if (pointerDown.orbit && !pointerDown.dragging && (pointerDown.moved || pointerDown.button === 2)) {
+    // Свободная камера: тянем мышь вправо — мир едет вправо (камера смотрит левее) и наоборот.
+    cam.yaw = (cam.yaw - dx * ORBIT_DEG_PER_PX + 3600) % 360;
+    cam.pitch = Math.max(CAM_PITCH_MIN, Math.min(CAM_PITCH_MAX, cam.pitch + dy * PITCH_DEG_PER_PX));
+    updateCamera();
+    updateAimFromPointer();
+  }
+  pointerDown.lastX = event.clientX;
+  pointerDown.lastY = event.clientY;
 });
 window.addEventListener('mouseup', (event) => {
   if (!pointerDown) return;
   const pd = pointerDown;
   pointerDown = null;
+  canvas.style.cursor = '';
   if (pd.dragging) { if (grabbedNodeId !== null) endGrab(); return; }
-  if (event.button !== 0) return;
+  if (pd.button !== 0) return;
+  // После вращения камеры (сдвиг мыши) клик не считается кликом по карте.
+  if (pd.moved || pd.orbit) return;
   if (!(event.target instanceof Element) || !event.target.closest('#map') && !event.target.closest('.maplibregl-canvas-container')) return;
   if (grabbedNodeId !== null) { endGrab(); return; }
   handleMapClick(event.clientX, event.clientY);
@@ -1638,8 +1816,6 @@ function handleMapClick(clientX: number, clientY: number): void {
     clearSelection();
     return;
   }
-  const p = map.project([aimLon, aimLat]);
-  void p;
   const node = nearestNodeAtScreen(clientX, clientY, 15);
   if (node) { selectObject('node', node.id, true, clientX, clientY); return; }
   const way = wayAtScreen(clientX, clientY);
@@ -1650,11 +1826,6 @@ function handleMapClick(clientX: number, clientY: number): void {
 map.on('dblclick', () => {
   if (drawGeom && drawGeom !== 'point' && draftPoints.length > 0) finishDraft();
 });
-window.addEventListener('mousemove', (event) => {
-  if (event.target instanceof Element && event.target.closest('#map')) return;
-  // при движении мыши вне карты прицел не меняем
-});
-map.on('mouseout', () => { /* прицел остаётся на последнем месте */ });
 // Клик по карте: MapLibre click не используем, чтобы различать drag/click.
 
 // ── Кнопки и панели ──────────────────────────────────────────────────────────
@@ -1708,7 +1879,7 @@ document.addEventListener('click', (event) => {
 });
 
 if (import.meta.env.DEV) {
-  (window as unknown as Record<string, unknown>).__walker = { map, data, player, signalsLayer, selectObject, refreshWorld, setDrawGeom, PRESET_BY_ID };
+  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
 }
 
 // Начальные данные/инициализация
