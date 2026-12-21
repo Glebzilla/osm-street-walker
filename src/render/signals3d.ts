@@ -56,6 +56,16 @@ const MAX_CALMINGS = 2000;
 const KX = 111320 * Math.cos((ORIGIN[1] * Math.PI) / 180);
 const KY = 110540;
 const COS_20 = Math.cos((20 * Math.PI) / 180);
+const COS_25 = Math.cos((25 * Math.PI) / 180);
+/** Поиск пешеходной тропинки у перехода, м. */
+const PED_SEARCH = 6;
+/** Максимальная длина пешеходной тропинки-перехода, на которую кладём зебру, м. */
+const MAX_CROSSING_WAY_LEN = 60;
+/** Пешеходные пути: по ним ориентируется зебра. */
+const PED_WIDTHS: Record<string, number> = {
+  footway: 2.0, pedestrian: 2.6, path: 1.6, steps: 1.6, cycleway: 1.8, bridleway: 1.6, corridor: 1.6,
+};
+const PED_RANK: Record<string, number> = {};
 
 /** Ширина проезжей части по классу дороги (как в layers.ts / ROAD_CLASSES), м. */
 const ROAD_WIDTHS: Record<string, number> = {
@@ -131,19 +141,29 @@ interface Fixture {
   doubleSided: boolean;
   stopLine?: StopLine;
   yieldTeeth?: YieldTeeth;
+  /** Куда смотрит светофор (единичный вектор, X — восток, Z — север). */
+  fx?: number;
+  fz?: number;
 }
 
-/** Зебра через дорогу: центр на проекции ноды перехода на ось way. */
-interface Zebra {
-  x: number;
-  z: number;
-  /** Единичный тангенс way (вдоль него вытянуты полосы зебры). */
-  tx: number;
-  tz: number;
-  /** Ширина проезжей части по классу дороги, м. */
-  width: number;
+/** Коридор зебры: ломаная вдоль пешеходной тропинки (или поперёк дороги, если тропинки нет). */
+interface ZebraCorridor {
+  /** Точки коридора в локальных координатах (X — восток, Z — север), м. */
+  pts: Array<[number, number]>;
+  /** Длина коридора, м. */
+  length: number;
   /** Переход размечен старой схемой crossing=* без новых ключей. */
   legacy: boolean;
+}
+
+/** Данные светофора для 3D-слоя. */
+export interface SignalLightInfo {
+  kind: 'light' | 'ped';
+  lon: number;
+  lat: number;
+  /** Куда смотрит светофор: единичный вектор, X — восток, Z — север. */
+  fx: number;
+  fz: number;
 }
 
 /** Лежачий полицейский / приподнятая площадка (traffic_calming): шахматная разметка поперёк дороги. */
@@ -331,12 +351,12 @@ class WayGrid {
   }
 }
 
-function buildGrid(data: OsmData, kind: 'road' | 'rail'): WayGrid {
+function buildGrid(data: OsmData, kind: 'road' | 'rail' | 'ped'): WayGrid {
   const grid = new WayGrid(SEARCH_RADIUS);
-  const widths = kind === 'road' ? ROAD_WIDTHS : RAIL_WIDTHS;
-  const ranks = kind === 'road' ? ROAD_RANK : RAIL_RANK;
+  const widths = kind === 'road' ? ROAD_WIDTHS : kind === 'rail' ? RAIL_WIDTHS : PED_WIDTHS;
+  const ranks = kind === 'road' ? ROAD_RANK : kind === 'rail' ? RAIL_RANK : PED_RANK;
   for (const way of data.ways.values()) {
-    const cls = kind === 'road' ? way.tags.highway : way.tags.railway;
+    const cls = kind === 'road' ? way.tags.highway : kind === 'rail' ? way.tags.railway : way.tags.highway;
     if (!cls || !Object.prototype.hasOwnProperty.call(widths, cls)) continue;
     const pts: Array<[number, number]> = [];
     const nodeIds: number[] = [];
@@ -477,6 +497,18 @@ function makeDirectional(
       };
     }
   }
+  if (kind === 'ped') {
+    // Пешеходный светофор смотрит через дорогу, навстречу идущему пешеходу.
+    const dx = hit.qx - x;
+    const dz = hit.qz - z;
+    const d = Math.hypot(dx, dz);
+    fixture.fx = d > 1e-6 ? dx / d : rx;
+    fixture.fz = d > 1e-6 ? dz / d : rz;
+  } else {
+    // Автомобильный — навстречу движению.
+    fixture.fx = -tx;
+    fixture.fz = -tz;
+  }
   return fixture;
 }
 
@@ -487,6 +519,8 @@ function makeCentered(kind: FixtureKind, px: number, pz: number): Fixture {
     x: px,
     z: pz,
     doubleSided: true,
+    fx: 0,
+    fz: 1,
   };
 }
 
@@ -583,19 +617,101 @@ function isZebraCrossing(tags: Record<string, string>): boolean {
   return crossing !== 'unmarked' && crossing !== 'no';
 }
 
-/** Зебра по ближайшему road-way: центр — проекция ноды перехода на ось дороги. */
-function resolveZebra(node: OsmNode, grid: WayGrid): Zebra | null {
+function distToPolyline(px: number, pz: number, pts: Array<[number, number]>): number {
+  let best = Infinity;
+  for (let i = 1; i < pts.length; i++) {
+    const ax = pts[i - 1][0], az = pts[i - 1][1];
+    const bx = pts[i][0], bz = pts[i][1];
+    const dx = bx - ax, dz = bz - az;
+    const l2 = dx * dx + dz * dz;
+    const t = l2 > 1e-9 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / l2)) : 0;
+    const d = Math.hypot(px - (ax + dx * t), pz - (az + dz * t));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function corridorLength(pts: Array<[number, number]>): number {
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  return len;
+}
+
+/** Точка и единичный тангенс на коридоре на расстоянии s от начала, м. */
+function corridorPointAt(pts: Array<[number, number]>, s: number): { x: number; z: number; tx: number; tz: number } {
+  let acc = 0;
+  let last = { x: pts[0][0], z: pts[0][1], tx: 1, tz: 0 };
+  for (let i = 1; i < pts.length; i++) {
+    const ax = pts[i - 1][0], az = pts[i - 1][1];
+    const bx = pts[i][0], bz = pts[i][1];
+    const dx = bx - ax, dz = bz - az;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-9) continue;
+    const tx = dx / len, tz = dz / len;
+    const t = Math.max(0, Math.min(len, s - acc));
+    last = { x: ax + tx * t, z: az + tz * t, tx, tz };
+    if (s <= acc + len + 1e-9 || i === pts.length - 1) return last;
+    acc += len;
+  }
+  return last;
+}
+
+/** Сколько полос зебры помещается вдоль коридора длины length (симметрично). */
+function stripeCountForLength(length: number): number {
+  return Math.max(1, Math.floor((length - ZEBRA_STRIPE_WIDTH) / ZEBRA_STRIPE_STEP + 1e-6) + 1);
+}
+const zebraStripeCount = stripeCountForLength;
+
+/**
+ * Зебра для ноды-перехода highway=crossing. Коридор идёт вдоль ближайшей пешеходной тропинки
+ * (а не просто поперёк дороги): зебра «смотрит» туда, куда идёт пешеход. Если тропинки рядом нет —
+ * как раньше, поперёк дороги на всю её ширину.
+ */
+function resolveZebra(node: OsmNode, roads: WayGrid, ped: WayGrid): ZebraCorridor | null {
   const [px, pz] = toLocal(node.lon, node.lat);
-  const hits = grid.near(px, pz, SEARCH_RADIUS);
+  const hits = roads.near(px, pz, SEARCH_RADIUS);
   if (hits.length === 0) return null;
-  const incident = grid.incidentWays(node.id);
+  const incident = roads.incidentWays(node.id);
   const incHits = hittingIncident(hits, incident);
   const pool = incHits.length > 0 ? incHits : hits;
   const primary = sortByDistance(pool)[0];
   const oldCrossing = (node.tags.crossing ?? '').trim().toLowerCase();
   const legacy = !!oldCrossing && oldCrossing !== 'no' && oldCrossing !== 'informal'
     && (!node.tags['crossing:signals'] || !node.tags['crossing:markings']);
-  return { x: primary.qx, z: primary.qz, tx: primary.tx, tz: primary.tz, width: primary.way.width, legacy };
+  const width = primary.way.width;
+  const nx = primary.tz;
+  const nz = -primary.tx;
+
+  // Ближайшая пешеходная тропинка: инцидентные ноде — в приоритете.
+  let dir: [number, number] | null = null;
+  const pedHits = ped.near(px, pz, PED_SEARCH);
+  if (pedHits.length > 0) {
+    const pedIncident = ped.incidentWays(node.id);
+    const pedInc = pedIncident.length > 0 ? pedHits.filter((h) => pedIncident.some((w) => w.id === h.way.id)) : [];
+    const pedPool = pedInc.length > 0 ? pedInc : pedHits.slice().sort((a, b) => a.dist - b.dist);
+    const ph = pedPool[0];
+    const along = Math.abs(ph.tx * primary.tx + ph.tz * primary.tz);
+    // Тропинка, идущая почти вдоль дороги, направление перехода не задаёт.
+    if (ph.dist <= 4.5 && along < COS_25) dir = [ph.tx, ph.tz];
+  }
+
+  if (dir) {
+    const [cx, cz] = dir;
+    const denom = cx * nx + cz * nz; // синус угла между тропинкой и дорогой
+    const half = Math.min(width * 1.25, width / (2 * Math.abs(denom)));
+    // Где линия тропинки пересекает ось дороги (не дальше 8 м от ноды).
+    let s = ((primary.qx - px) * nx + (primary.qz - pz) * nz) / denom;
+    s = Math.max(-8, Math.min(8, s));
+    const ox = px + cx * s;
+    const oz = pz + cz * s;
+    return { pts: [[ox - cx * half, oz - cz * half], [ox + cx * half, oz + cz * half]], length: half * 2, legacy };
+  }
+  const half = width / 2;
+  return {
+    pts: [[primary.qx - nx * half, primary.qz - nz * half], [primary.qx + nx * half, primary.qz + nz * half]],
+    length: width,
+    legacy,
+  };
 }
 
 /** Шахматная разметка неровности по ближайшему road-way: центр — проекция ноды на ось дороги. */
@@ -610,11 +726,6 @@ function resolveCalming(node: OsmNode, grid: WayGrid): Calming | null {
   const pool = incHits.length > 0 ? incHits : hits;
   const primary = sortByDistance(pool)[0];
   return { x: primary.qx, z: primary.qz, tx: primary.tx, tz: primary.tz, width: primary.way.width, kind };
-}
-
-/** Сколько белых полос зебры помещается поперёк дороги (симметрично относительно оси). */
-function zebraStripeCount(width: number): number {
-  return Math.max(1, Math.floor((width - ZEBRA_STRIPE_WIDTH) / ZEBRA_STRIPE_STEP + 1e-6) + 1);
 }
 
 interface LocalPoint {
@@ -669,9 +780,10 @@ function dedupeNearNodes(nodes: OsmNode[], radius: number): { kept: OsmNode[]; r
   return { kept, removed };
 }
 
-function collectFixtures(data: OsmData): { fixtures: Fixture[]; zebras: Zebra[]; calmings: Calming[]; stats: SignalsStats } {
+function collectFixtures(data: OsmData): { fixtures: Fixture[]; zebras: ZebraCorridor[]; calmings: Calming[]; stats: SignalsStats } {
   const roads = buildGrid(data, 'road');
   const rails = buildGrid(data, 'rail');
+  const ped = buildGrid(data, 'ped');
 
   // Приоритет при упоре в лимит: светофоры, STOP, ж/д светофоры, «Уступите дорогу».
   const carSignals: OsmNode[] = [];
@@ -729,16 +841,48 @@ function collectFixtures(data: OsmData): { fixtures: Fixture[]; zebras: Zebra[];
     pedKept.push(ped);
   }
 
-  // Зебры строим для всех переходов с разметкой (включая переходы со светофором;
-  // нода попадает сюда один раз, даже если у неё есть и светофор, и разметка).
-  const zebras: Zebra[] = [];
+  // Зебры вдоль пешеходных тропинок:
+  // 1) пешеходная тропинка сама помечена как переход (footway=crossing и т.п.) — зебра на всю её длину;
+  // 2) нода highway=crossing — коридор вдоль ближайшей пешеходной тропинки (или поперёк дороги, если тропинки нет).
+  const zebras: ZebraCorridor[] = [];
+  const coveredNodes = new Set<number>();
+  for (const way of data.ways.values()) {
+    if (zebras.length >= MAX_ZEBRAS) break;
+    const t = way.tags ?? {};
+    const isCrossingWay = t.footway === 'crossing' || t.cycleway === 'crossing' || t.highway === 'crossing';
+    if (!isCrossingWay || !isZebraCrossing(t)) continue;
+    const pts: Array<[number, number]> = [];
+    for (const nodeId of way.nodes) {
+      const n = data.nodes.get(nodeId);
+      if (!n) continue;
+      pts.push(toLocal(n.lon, n.lat));
+      coveredNodes.add(nodeId);
+    }
+    const len = corridorLength(pts);
+    if (pts.length < 2 || len < 1.0 || len > MAX_CROSSING_WAY_LEN) continue;
+    // Зебра-тропинка имеет смысл, только если она действительно пересекает автомобильную дорогу.
+    let nearRoad = false;
+    for (const p of pts) {
+      if (roads.near(p[0], p[1], SEARCH_RADIUS).length > 0) { nearRoad = true; break; }
+    }
+    if (!nearRoad) continue;
+    const oldCrossing = (t.crossing ?? '').trim().toLowerCase();
+    const legacy = !!oldCrossing && oldCrossing !== 'no' && oldCrossing !== 'informal'
+      && (!t['crossing:signals'] || !t['crossing:markings']);
+    zebras.push({ pts, length: len, legacy });
+  }
+  const crossingCorridors = zebras.map((z) => z.pts);
   for (const node of otherCrossings) {
     if (zebras.length >= MAX_ZEBRAS) break;
-    const zebra = resolveZebra(node, roads);
+    if (coveredNodes.has(node.id)) continue;
+    const [px, pz] = toLocal(node.lon, node.lat);
+    // Нода на тропинке-переходе или рядом с её зеброй — не дублируем.
+    if (crossingCorridors.some((pts) => distToPolyline(px, pz, pts) < 2.5)) continue;
+    const zebra = resolveZebra(node, roads, ped);
     if (zebra) zebras.push(zebra);
   }
   let zebraStripes = 0;
-  for (const zebra of zebras) zebraStripes += zebraStripeCount(zebra.width);
+  for (const zebra of zebras) zebraStripes += stripeCountForLength(corridorLength(zebra.pts));
 
   // Шахматная разметка «лежачих полицейских» и приподнятых площадок.
   calmingNodes.sort((a, b) => a.id - b.id);
@@ -796,13 +940,15 @@ function collectFixtures(data: OsmData): { fixtures: Fixture[]; zebras: Zebra[];
   return { fixtures, zebras, calmings, stats };
 }
 
-function fixtureSignature(fixtures: Fixture[], zebras: Zebra[], calmings: Calming[]): string {
+function fixtureSignature(fixtures: Fixture[], zebras: ZebraCorridor[], calmings: Calming[]): string {
   const parts: string[] = [];
   for (const f of fixtures) {
     parts.push([
       f.kind,
       f.x.toFixed(2),
       f.z.toFixed(2),
+      f.fx !== undefined ? f.fx.toFixed(3) : '',
+      f.fz !== undefined ? f.fz.toFixed(3) : '',
       f.doubleSided ? 'd' : 's',
       f.stopLine
         ? [f.stopLine.x.toFixed(2), f.stopLine.z.toFixed(2), f.stopLine.ux.toFixed(3), f.stopLine.uz.toFixed(3), f.stopLine.length.toFixed(2)].join(',')
@@ -813,7 +959,7 @@ function fixtureSignature(fixtures: Fixture[], zebras: Zebra[], calmings: Calmin
     ].join(':'));
   }
   const zebraParts = zebras.map((z) =>
-    [z.x.toFixed(2), z.z.toFixed(2), z.tx.toFixed(3), z.tz.toFixed(3), z.width.toFixed(2), z.legacy ? 'old' : 'new'].join(','),
+    [z.legacy ? 'old' : 'new', z.pts.map((p) => p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(';')].join(':'),
   );
   const calmingParts = calmings.map((c) =>
     [c.kind, c.x.toFixed(2), c.z.toFixed(2), c.tx.toFixed(3), c.tz.toFixed(3), c.width.toFixed(2)].join(','),
@@ -1010,23 +1156,27 @@ function stopLineRing(sl: StopLine): [number, number][] {
   return rectRing(sl.x, sl.z, sl.ux, sl.uz, sl.length, sl.thick);
 }
 
-/** Полигоны зебры: белые полосы вдоль дороги, симметрично поперёк всей проезжей части. */
-function zebraFeatures(zebras: Zebra[]): Feature[] {
+/**
+ * Полигоны зебры: полосы поперёк коридора, сам коридор идёт вдоль пешеходной тропинки.
+ * Шаг и размер полос — как в OSM Transit Editor; коридор может быть ломаной (тропинка-переход).
+ */
+function zebraFeatures(zebras: ZebraCorridor[]): Feature[] {
   const features: Feature[] = [];
   for (const zebra of zebras) {
-    const count = zebraStripeCount(zebra.width);
-    // Поперечный вектор (вправо от way).
-    const rx = zebra.tz;
-    const rz = -zebra.tx;
+    const total = corridorLength(zebra.pts);
+    if (total < 0.2) continue;
+    const count = stripeCountForLength(total);
     for (let i = 0; i < count; i++) {
-      const lateral = (i - (count - 1) / 2) * ZEBRA_STRIPE_STEP;
-      const cx = zebra.x + rx * lateral;
-      const cz = zebra.z + rz * lateral;
+      const along = total / 2 + (i - (count - 1) / 2) * ZEBRA_STRIPE_STEP;
+      const p = corridorPointAt(zebra.pts, along);
+      // Полоса вытянута поперёк коридора (вдоль дороги), коридор — вдоль пешеходной тропинки.
+      const ux = -p.tz;
+      const uz = p.tx;
       features.push({
         type: 'Feature',
         geometry: {
           type: 'Polygon',
-          coordinates: [rectRing(cx, cz, zebra.tx, zebra.tz, ZEBRA_STRIPE_LENGTH, ZEBRA_STRIPE_WIDTH)],
+          coordinates: [rectRing(p.x, p.z, ux, uz, ZEBRA_STRIPE_LENGTH, ZEBRA_STRIPE_WIDTH)],
         },
         properties: { zebra: 1, legacy: zebra.legacy ? 1 : 0 },
       });
@@ -1102,19 +1252,22 @@ function yieldTeethFeatures(teeth: YieldTeeth): Feature[] {
 
 function buildCollections(
   fixtures: Fixture[],
-  zebras: Zebra[],
+  zebras: ZebraCorridor[],
   calmings: Calming[],
 ): { points: FeatureCollection; stopLines: FeatureCollection; calming: FeatureCollection } {
   const points: Feature[] = [];
   const stopLines: Feature[] = [...zebraFeatures(zebras)];
   const calming: Feature[] = calmingFeatures(calmings);
   for (const f of fixtures) {
-    const [lon, lat] = toGeo(f.x, f.z);
-    points.push({
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: [lon, lat] },
-      properties: { icon: ICON_BY_KIND[f.kind] },
-    });
+    // Светофоры (автомобильные и пешеходные) рисуются 3D-моделями, плоские иконки — только для знаков.
+    if (f.kind !== 'light' && f.kind !== 'ped') {
+      const [lon, lat] = toGeo(f.x, f.z);
+      points.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [lon, lat] },
+        properties: { icon: ICON_BY_KIND[f.kind] },
+      });
+    }
     if (f.stopLine) {
       stopLines.push({
         type: 'Feature',
@@ -1153,6 +1306,8 @@ export class Signals3DLayer {
   private points: FeatureCollection = EMPTY_COLLECTION;
   private stopLines: FeatureCollection = EMPTY_COLLECTION;
   private calmingData: FeatureCollection = EMPTY_COLLECTION;
+  private lightsValue: SignalLightInfo[] = [];
+  private zebrasValue: Array<Array<[number, number]>> = [];
   private statsValue: SignalsStats = {
     sourceLightNodes: 0,
     sourceStopNodes: 0,
@@ -1307,12 +1462,29 @@ export class Signals3DLayer {
     return { ...this.statsValue };
   }
 
+  /** Светофоры для 3D-слоя (автомобильные и пешеходные) с координатами и направлением взгляда. */
+  getLights(): SignalLightInfo[] {
+    return this.lightsValue;
+  }
+
+  /** Коридоры зебр (lon/lat) — для отладки и проверок. */
+  getZebraCorridors(): Array<Array<[number, number]>> {
+    return this.zebrasValue;
+  }
+
   setData(data: OsmData): void {
     const { fixtures, zebras, calmings, stats } = collectFixtures(data);
     this.statsValue = stats;
     const signature = fixtureSignature(fixtures, zebras, calmings);
     if (signature === this.signature) return;
     this.signature = signature;
+    this.lightsValue = fixtures
+      .filter((f) => f.kind === 'light' || f.kind === 'ped')
+      .map((f) => {
+        const [lon, lat] = toGeo(f.x, f.z);
+        return { kind: f.kind as 'light' | 'ped', lon, lat, fx: f.fx ?? 0, fz: f.fz ?? 1 };
+      });
+    this.zebrasValue = zebras.map((z) => z.pts.map((p) => toGeo(p[0], p[1])));
     const { points, stopLines, calming } = buildCollections(fixtures, zebras, calmings);
     this.points = points;
     this.stopLines = stopLines;

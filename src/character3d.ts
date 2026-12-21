@@ -170,7 +170,9 @@ export class CharacterLayer implements CustomLayerInterface {
     this.headingRad = headingRad;
     this.walkPhase = walkPhase;
     this.moving = moving ? 1 : 0;
-    this.local.rotation.y = headingRad;
+    // Модель построена лицом в +Z; после rotateX(PI/2) +Z уходит на юг, поэтому доворачиваем на PI,
+    // чтобы человечек смотрел по ходу движения, а камера видела его со спины.
+    this.local.rotation.y = Math.PI - headingRad;
     const swing = Math.sin(walkPhase) * 0.72 * this.moving;
     const idle = Math.sin(walkPhase * 0.35) * 0.04 * (1 - this.moving);
     this.legL.rotation.x = swing + idle;

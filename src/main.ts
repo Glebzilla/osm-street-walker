@@ -6,10 +6,11 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { CharacterLayer, DEFAULT_CHARACTER, type CharacterConfig } from './character3d';
 import { fetchBBox } from './osm/api';
 import { Signals3DLayer } from './render/signals3d';
+import { TrafficLights3DLayer } from './render/lights3d';
 import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
 import {
   PRESETS, PRESET_BY_ID, presetsForGeom, findMatchingPreset, tagValuesFor, iconForTagKey,
-  iconForTagValue, colorForTags, type GeomKind, type Preset,
+  iconForTagValue, colorForTags, describeTag, type GeomKind, type Preset,
 } from './presets';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
@@ -146,11 +147,13 @@ const map = new maplibregl.Map({
   minZoom: 15,
 }) as MapLibreMap;
 
-map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
-map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+// Атрибуция — в левом верхнем углу, зум — в правом верхнем: низ справа занят растущей панелью истории.
+map.addControl(new maplibregl.AttributionControl({ compact: true }), 'top-left');
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
 
 const characterLayer = new CharacterLayer(characterConfig);
 const signalsLayer = new Signals3DLayer();
+const trafficLights3d = new TrafficLights3DLayer();
 
 // ── Геометрия / классификация ────────────────────────────────────────────────
 function isWayDeleted(id: number): boolean { return deletedWays.has(id); }
@@ -349,6 +352,7 @@ function refreshSignals(): void {
     if (!isWayDeleted(id)) liveWays.set(id, way);
   }
   signalsLayer.setData({ nodes: liveNodes, ways: liveWays, relations: data.relations });
+  trafficLights3d.setLights(signalsLayer.getLights());
 }
 function scheduleRefresh(): void {
   if (refreshPending) return;
@@ -433,6 +437,7 @@ map.on('load', () => {
     paint: { 'circle-radius': 3.5, 'circle-color': '#4db5ff', 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 1.5 } } as never);
   signalsLayer.attach(map);
   signalsLayer.setCalmingVisible(true);
+  map.addLayer(trafficLights3d as never);
   map.addLayer(characterLayer as never);
   refreshWorld();
   updateAimFromPointer();
@@ -772,7 +777,11 @@ interface RingState {
   view: RingView;
   valueKey?: string;
   cameFromRoot?: boolean;
+  /** Страница длинного списка (пресеты, значения, теги): на одной ромашке не больше 8 лепестков. */
+  page?: number;
 }
+/** Пунктов на странице ромашки: 6 + до 2 лепестков-переключателей = максимум 8 лепестков. */
+const RING_PAGE_SIZE = 6;
 let ringState: RingState | null = null;
 
 function hideRingInfo(): void { ringInfoEl.classList.add('hidden'); }
@@ -784,7 +793,7 @@ function closeRing(): void {
 }
 function openRingScreenAt(x: number, y: number, view: RingView, valueKey?: string, cameFromRoot = false): void {
   if (!selection) return;
-  ringState = { center: { x, y }, view, ...(valueKey ? { valueKey } : {}), cameFromRoot };
+  ringState = { center: { x, y }, view, ...(valueKey ? { valueKey } : {}), cameFromRoot, page: 0 };
   renderRing();
 }
 function openRingForSelection(clientX: number, clientY: number): void {
@@ -829,77 +838,107 @@ function renderRing(): void {
   const tags = selectedTags();
   interface Item { icon: string; text?: string; label: string; details: string[]; color: string; action: () => void; extraClass?: string; }
   const items: Item[] = [];
+  const go = (next: RingState): void => {
+    ringState = next;
+    renderRing();
+  };
+  const pageText = (page: number, pageCount: number): string => 'ещё ' + (page + 2) + '/' + pageCount;
+  const backItem = (label: string, action: () => void): Item => ({
+    icon: '↩', text: 'назад', label, details: ['Вернуться назад'], color: '#4db5ff', extraClass: 'back', action,
+  });
+  const prevItem = (label: string, action: () => void): Item => ({
+    icon: '◀', text: 'назад', label, details: ['Предыдущая страница'], color: '#4db5ff', extraClass: 'back', action,
+  });
+  const nextItem = (label: string, page: number, pageCount: number, action: () => void): Item => ({
+    icon: '▶', text: pageText(page, pageCount), label, details: ['Следующая страница (' + (page + 2) + ' из ' + pageCount + ')'], color: '#4be3e0', extraClass: 'pager', action,
+  });
+
   if (view === 'presets') {
     const presets = presetsForGeom(geom);
-    presets.forEach((preset, i) => {
+    const pageCount = Math.max(1, Math.ceil(presets.length / RING_PAGE_SIZE));
+    const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
+    const cameFromRoot = !!ringState.cameFromRoot;
+    const needBack = cameFromRoot || Object.keys(tags).length > 0;
+    const slice = presets.slice(page * RING_PAGE_SIZE, page * RING_PAGE_SIZE + RING_PAGE_SIZE);
+    slice.forEach((preset, i) => {
       items.push({
         icon: preset.icon,
-        label: preset.label,
+        label: preset.label + (pageCount > 1 ? ' · типы ' + (page + 1) + '/' + pageCount : ''),
         details: Object.entries(preset.tags).map(([k, v]) => k + ' = ' + v),
-        color: MARKER_COLORS[i % MARKER_COLORS.length],
+        color: MARKER_COLORS[(i + page * RING_PAGE_SIZE) % MARKER_COLORS.length],
         action: () => {
           applyPresetToSelected(preset);
           const tagsNow = selectedTags();
-          ringState = { center, view: Object.keys(tagsNow).length > 0 ? 'root' : 'presets', cameFromRoot: false };
-          renderRing();
+          go({ center, view: Object.keys(tagsNow).length > 0 ? 'root' : 'presets', cameFromRoot: false, page: 0 });
         },
       });
     });
-    if (ringState.cameFromRoot || Object.keys(tags).length > 0) {
-      items.push({
-        icon: '↩', label: 'Назад', details: [], color: 'var(--blue)', extraClass: 'back',
-        action: () => { ringState = { center, view: 'root', cameFromRoot: false }; renderRing(); },
-      });
+    if (page > 0) {
+      items.push(prevItem('Предыдущие типы', () => go({ center, view: 'presets', cameFromRoot, page: page - 1 })));
+    } else if (needBack) {
+      items.push(backItem('Назад к тегам', () => go({ center, view: 'root', cameFromRoot: false, page: 0 })));
+    }
+    if (page < pageCount - 1) {
+      items.push(nextItem('Ещё типы', page, pageCount, () => go({ center, view: 'presets', cameFromRoot, page: page + 1 })));
     }
   } else if (view === 'root') {
-    const entries = Object.entries(tags).slice(0, 9);
-    entries.forEach(([key, value], i) => {
+    const all = Object.entries(tags);
+    // Если тегов много — по 5 на страницу, чтобы вместе с «ещё», «назад» и «Сменить тип» вышло не больше 8 лепестков.
+    const perPage = all.length > RING_PAGE_SIZE ? RING_PAGE_SIZE - 1 : RING_PAGE_SIZE;
+    const pageCount = Math.max(1, Math.ceil(all.length / perPage));
+    const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
+    const slice = all.slice(page * perPage, page * perPage + perPage);
+    slice.forEach(([key, value], i) => {
       items.push({
         icon: iconForTagKey(key),
+        text: value.length <= 6 ? value : undefined,
         label: key + ' = ' + value,
-        details: [key + ' = ' + value],
-        color: MARKER_COLORS[(i + 1) % MARKER_COLORS.length],
-        action: () => {
-          if (selection && selection.geom === 'point' && key === 'highway' && ['crossing', 'traffic_signals', 'stop', 'give_way', 'bus_stop', 'street_lamp'].includes(value)) {
-            // всё равно показываем значения
-          }
-          ringState = { center, view: 'values', valueKey: key };
-          renderRing();
-        },
+        details: [key + ' = ' + value, describeTag(key, value)],
+        color: MARKER_COLORS[(i + page * perPage + 1) % MARKER_COLORS.length],
+        action: () => go({ center, view: 'values', valueKey: key, page: 0 }),
       });
     });
+    if (page > 0) items.push(prevItem('Предыдущие теги', () => go({ center, view: 'root', page: page - 1 })));
+    if (page < pageCount - 1) items.push(nextItem('Ещё теги', page, pageCount, () => go({ center, view: 'root', page: page + 1 })));
     items.push({
       icon: '⟳', label: 'Сменить тип', details: ['Выбрать другой пресет объекта'], color: 'var(--orange)', extraClass: 'change-type',
-      action: () => { ringState = { center, view: 'presets', cameFromRoot: true }; renderRing(); },
+      action: () => go({ center, view: 'presets', cameFromRoot: true, page: 0 }),
     });
   } else if (view === 'values' && ringState.valueKey) {
     const key = ringState.valueKey;
     const current = tags[key] ?? '';
     const values = tagValuesFor(geom, key, current);
-    values.forEach((entry, i) => {
+    const pageCount = Math.max(1, Math.ceil(values.length / RING_PAGE_SIZE));
+    const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
+    const slice = values.slice(page * RING_PAGE_SIZE, page * RING_PAGE_SIZE + RING_PAGE_SIZE);
+    slice.forEach((entry, i) => {
       items.push({
         icon: iconForTagValue(key, entry.value),
         text: entry.value.length <= 7 ? entry.value : undefined,
         label: entry.label + ' · ' + key + ' = ' + entry.value,
         details: [key + ' = ' + entry.value, entry.label],
-        color: MARKER_COLORS[i % MARKER_COLORS.length],
+        color: MARKER_COLORS[(i + page * RING_PAGE_SIZE) % MARKER_COLORS.length],
         action: () => {
           setSelectedTagValue(key, entry.value, key + ' = ' + entry.value);
-          ringState = { center, view: 'root' };
-          renderRing();
+          go({ center, view: 'root', page: 0 });
         },
       });
     });
-    items.push({
-      icon: '↩', label: 'Назад', details: [], color: 'var(--blue)', extraClass: 'back',
-      action: () => { ringState = { center, view: 'root' }; renderRing(); },
-    });
+    if (page > 0) {
+      items.push(prevItem('Предыдущие значения', () => go({ center, view: 'values', valueKey: key, page: page - 1 })));
+    } else {
+      items.push(backItem('Назад к тегам', () => go({ center, view: 'root', page: 0 })));
+    }
+    if (page < pageCount - 1) {
+      items.push(nextItem('Ещё значения', page, pageCount, () => go({ center, view: 'values', valueKey: key, page: page + 1 })));
+    }
   }
   const centerDot = document.createElement('div');
   centerDot.className = 'ring-center';
   ringMenuEl.appendChild(centerDot);
   const n = items.length;
-  const radius = n <= 4 ? 68 : n <= 7 ? 82 : n <= 10 ? 96 : 108;
+  // Не больше 8 лепестков: при n<=6 радиус 88, при 7–8 — 106, соседние лепестки не перекрываются.
+  const radius = n <= 4 ? 72 : n <= 6 ? 88 : 106;
   items.forEach((item, index) => {
     const angle = -Math.PI / 2 + (index * Math.PI * 2) / Math.max(1, n);
     const bx = Math.round(Math.cos(angle) * radius);
@@ -909,7 +948,7 @@ function renderRing(): void {
     btn.className = 'ring-petal' + (item.extraClass ? ' ' + item.extraClass : '');
     btn.style.left = bx + 'px';
     btn.style.top = by + 'px';
-    if (item.color.startsWith('var(')) btn.style.setProperty('--c', item.color); else btn.style.setProperty('--c', item.color);
+    btn.style.setProperty('--c', item.color);
     btn.title = item.label;
     const ic = document.createElement('span');
     ic.textContent = item.icon;
