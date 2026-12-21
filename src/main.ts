@@ -1,0 +1,1661 @@
+import 'maplibre-gl/dist/maplibre-gl.css';
+import * as maplibregl from 'maplibre-gl';
+import type { GeoJSONSource, Map as MapLibreMap } from 'maplibre-gl';
+import './style.css';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+import { CharacterLayer, DEFAULT_CHARACTER, type CharacterConfig } from './character3d';
+import { fetchBBox } from './osm/api';
+import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
+import {
+  PRESETS, PRESET_BY_ID, presetsForGeom, findMatchingPreset, tagValuesFor, iconForTagKey,
+  iconForTagValue, colorForTags, type GeomKind, type Preset,
+} from './presets';
+
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
+
+// ── Константы ────────────────────────────────────────────────────────────────
+const DEFAULT_CENTER: [number, number] = [49.1064, 55.7963]; // Казань, центр
+const params = new URLSearchParams(window.location.search);
+const rawLon = params.get('lon');
+const rawLat = params.get('lat');
+const initialLon = rawLon !== null && rawLon.trim() !== '' ? Number(rawLon) : NaN;
+const initialLat = rawLat !== null && rawLat.trim() !== '' ? Number(rawLat) : NaN;
+const startLon = Number.isFinite(initialLon) && Math.abs(initialLon) <= 180 ? initialLon : DEFAULT_CENTER[0];
+const startLat = Number.isFinite(initialLat) && Math.abs(initialLat) <= 85 ? initialLat : DEFAULT_CENTER[1];
+const AIM_MAX_M = 18;
+const TURN_SPEED = 95; // градусов в секунду
+const BASE_SPEED = 2.3; // м/с при ×1
+const AREA_HALF_LAT = 0.0018;
+const AREA_HALF_LON = 0.0030;
+const CHAR_KEY = 'osm-street-walker.character.v1';
+const MARKER_COLORS = ['#ffd84a', '#4db5ff', '#ff7ad9', '#5be37f', '#b589ff', '#ffa63d', '#4be3e0', '#ff5d6c'];
+
+// ── DOM ──────────────────────────────────────────────────────────────────────
+const $id = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
+const mapEl = $id('map');
+const addressEl = $id('address');
+const coordsEl = $id('coords');
+const presetListEl = $id('preset-list');
+const selectedBoxEl = $id('selected-box');
+const selectedKindEl = $id('selected-kind');
+const selectedTagsEl = $id('selected-tags');
+const historyListEl = $id('history-list');
+const undoBtn = $id<HTMLButtonElement>('undo-btn');
+const redoBtn = $id<HTMLButtonElement>('redo-btn');
+const exportBtn = $id<HTMLButtonElement>('export-btn');
+const statusEl = $id('status-msg');
+const loadingEl = $id('loading');
+const ringMenuEl = $id('ring-menu');
+const ringInfoEl = $id('ring-info');
+const charModalEl = $id('char-modal');
+const charFormEl = $id('char-form');
+const charPreviewEl = $id<HTMLCanvasElement>('char-preview');
+
+// ── Состояние мира ───────────────────────────────────────────────────────────
+const data: OsmData = emptyData();
+const dirtyNodes = new Set<number>();
+const dirtyWays = new Set<number>();
+const newNodes = new Set<number>();
+const newWays = new Set<number>();
+const deletedNodes = new Set<number>();
+const deletedWays = new Set<number>();
+let nextNodeId = -100001;
+let nextWayId = -10001;
+
+const player = { lon: startLon, lat: startLat, heading: 0 };
+const keys = new Set<string>();
+let speedMul = 2;
+let walkPhase = 0;
+
+// Выделение / рисование / перетаскивание
+type SelKind = 'node' | 'way';
+interface Selection { kind: SelKind; id: number; geom: GeomKind; }
+let selection: Selection | null = null;
+let drawGeom: GeomKind | null = null;
+let activePresetId: string | null = null;
+let draftPoints: LonLat[] = [];
+let grabbedNodeId: number | null = null;
+let grabOldPoint: LonLat | null = null;
+let grabSource: 'space' | 'mouse' | 'move' = 'space';
+let pointerDown: { x: number; y: number; nodeId: number | null; dragging: boolean } | null = null;
+let pointerPx = { x: window.innerWidth / 2, y: window.innerHeight * 0.43 };
+let aimLon = startLon;
+let aimLat = startLat + 0.00004;
+
+// История
+interface HistoryEntry { label: string; undo: () => void; redo: () => void; }
+const historyEntries: HistoryEntry[] = [];
+let historyIndex = 0;
+
+// Загрузка областей
+const loadedBBoxes: BBox[] = [];
+let loadingArea = false;
+let lastLoadPoint: LonLat | null = null;
+let queuedLoad: LonLat | null = null;
+
+// Обратное геокодирование
+let lastGeocodePoint: LonLat | null = null;
+let lastGeocodeAt = 0;
+let geocodeSeq = 0;
+
+// Символы/цвета для 3D-человечка
+function loadCharacter(): CharacterConfig {
+  try {
+    const raw = localStorage.getItem(CHAR_KEY);
+    if (raw) {
+      const cfg = JSON.parse(raw) as Partial<CharacterConfig>;
+      if (cfg && (cfg.gender === 'boy' || cfg.gender === 'girl')) {
+        return { ...DEFAULT_CHARACTER, ...cfg } as CharacterConfig;
+      }
+    }
+  } catch { /* ignore */ }
+  return { ...DEFAULT_CHARACTER };
+}
+let characterConfig = loadCharacter();
+let hasSavedCharacter = false;
+try { hasSavedCharacter = !!localStorage.getItem(CHAR_KEY); } catch { /* ignore */ }
+
+// ── Карта ────────────────────────────────────────────────────────────────────
+const map = new maplibregl.Map({
+  container: mapEl,
+  style: {
+    version: 8,
+    sources: {
+      esri: {
+        type: 'raster',
+        tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+        tileSize: 256,
+        maxzoom: 19,
+        attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
+      },
+    },
+    layers: [{ id: 'esri', type: 'raster', source: 'esri' }],
+  } as never,
+  center: [player.lon, player.lat],
+  zoom: 19.5,
+  pitch: 62,
+  bearing: player.heading,
+  attributionControl: false,
+  dragPan: false,
+  dragRotate: false,
+  keyboard: false,
+  doubleClickZoom: false,
+  touchZoomRotate: false,
+  maxZoom: 21,
+  minZoom: 15,
+}) as MapLibreMap;
+
+map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+
+const characterLayer = new CharacterLayer(characterConfig);
+
+// ── Геометрия / классификация ────────────────────────────────────────────────
+function isWayDeleted(id: number): boolean { return deletedWays.has(id); }
+function isNodeDeleted(id: number): boolean { return deletedNodes.has(id); }
+function isWayArea(way: OsmWay): boolean {
+  const tags = way.tags ?? {};
+  const closed = way.nodes.length >= 4 && way.nodes[0] === way.nodes[way.nodes.length - 1];
+  if (!closed) return false;
+  if (tags.area === 'no') return false;
+  if (tags.area === 'yes' && !tags.highway) return true;
+  if (tags.building || tags['building:part'] || tags.landuse || tags.leisure || tags.amenity || tags.tourism || tags.historic || tags.shop || tags.office || tags.craft) return true;
+  if (tags.natural && !['tree_row', 'cliff', 'ridge', 'arete', 'coastline'].includes(tags.natural)) return true;
+  if (tags.waterway === 'riverbank' || tags.waterway === 'dock') return true;
+  if (tags.man_made && tags.man_made !== 'pipeline' && tags.man_made !== 'embankment') return true;
+  if (tags.railway === 'platform' || tags.public_transport === 'platform') return true;
+  return false;
+}
+function liveNodePoint(id: number): LonLat | null {
+  if (isNodeDeleted(id)) return null;
+  const node = data.nodes.get(id);
+  return node ? [node.lon, node.lat] : null;
+}
+function wayCoords(way: OsmWay): LonLat[] {
+  const out: LonLat[] = [];
+  for (const id of way.nodes) {
+    const pt = liveNodePoint(id);
+    if (pt) out.push(pt);
+  }
+  return out;
+}
+function metersPerLon(lat: number): number { return 111320 * Math.cos((lat * Math.PI) / 180); }
+const M_PER_LAT = 110540;
+
+function geomForWay(way: OsmWay): GeomKind { return isWayArea(way) ? 'area' : 'line'; }
+function geomForNode(node: OsmNode): GeomKind { return 'point'; }
+
+function selectedNode(): OsmNode | null {
+  if (!selection || selection.kind !== 'node') return null;
+  return data.nodes.get(selection.id) ?? null;
+}
+function selectedWay(): OsmWay | null {
+  if (!selection || selection.kind !== 'way') return null;
+  return data.ways.get(selection.id) ?? null;
+}
+function selectedTags(): Record<string, string> {
+  const node = selectedNode();
+  if (node) return node.tags;
+  const way = selectedWay();
+  return way ? way.tags : {};
+}
+
+// ── Статус / загрузка ────────────────────────────────────────────────────────
+let statusTimer: number | undefined;
+function setStatus(text: string, warn = false): void {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('warn', warn);
+  statusEl.classList.add('visible');
+  if (statusTimer !== undefined) window.clearTimeout(statusTimer);
+  statusTimer = window.setTimeout(() => statusEl.classList.remove('visible'), warn ? 4200 : 2600);
+}
+function setLoading(text: string | null): void {
+  if (text) { loadingEl.textContent = text; loadingEl.classList.remove('hidden'); }
+  else loadingEl.classList.add('hidden');
+}
+
+// ── Загрузка OSM ─────────────────────────────────────────────────────────────
+async function ensureAreaAround(lon: number, lat: number): Promise<void> {
+  if (loadingArea) { queuedLoad = [lon, lat]; return; }
+  loadingArea = true;
+  setLoading('Загрузка OSM…');
+  const bbox: BBox = {
+    west: lon - AREA_HALF_LON,
+    south: lat - AREA_HALF_LAT,
+    east: lon + AREA_HALF_LON,
+    north: lat + AREA_HALF_LAT,
+  };
+  try {
+    const loaded = await fetchBBox(bbox);
+    mergeLoadedData(loaded);
+    loadedBBoxes.push(bbox);
+    lastLoadPoint = [lon, lat];
+    refreshWorld();
+    void updateAddress(true);
+  } catch (error) {
+    setStatus('Не удалось загрузить OSM: ' + (error instanceof Error ? error.message : String(error)), true);
+    window.setTimeout(() => { if (!loadingArea) void ensureAreaAround(lon, lat); }, 4000);
+  } finally {
+    loadingArea = false;
+    setLoading(null);
+    if (queuedLoad) { const q = queuedLoad; queuedLoad = null; void ensureAreaAround(q[0], q[1]); }
+  }
+}
+function mergeLoadedData(loaded: OsmData): void {
+  for (const [id, node] of loaded.nodes) {
+    if (newNodes.has(id) || dirtyNodes.has(id) || deletedNodes.has(id)) continue;
+    const old = data.nodes.get(id);
+    if (!old) data.nodes.set(id, node);
+    else { old.version = node.version; old.lat = node.lat; old.lon = node.lon; old.tags = node.tags; }
+  }
+  for (const [id, way] of loaded.ways) {
+    if (newWays.has(id) || dirtyWays.has(id) || deletedWays.has(id)) continue;
+    const old = data.ways.get(id);
+    if (!old) data.ways.set(id, way);
+    else { old.version = way.version; old.nodes = way.nodes; old.tags = way.tags; }
+  }
+}
+function pointInBBox(b: BBox, lon: number, lat: number): boolean {
+  return lon >= b.west && lon <= b.east && lat >= b.south && lat <= b.north;
+}
+
+// ── Построение слоёв карты ───────────────────────────────────────────────────
+function isSelected(kind: SelKind, id: number): boolean {
+  return !!selection && selection.kind === kind && selection.id === id;
+}
+function featureCollection(features: object[]): { type: 'FeatureCollection'; features: object[] } {
+  return { type: 'FeatureCollection', features };
+}
+function polyFeature(way: OsmWay, coords: LonLat[], color: string, selected: boolean): object {
+  const ring = coords.slice();
+  const first = ring[0]; const last = ring[ring.length - 1];
+  if (!first || !last) return {};
+  if (first[0] !== last[0] || first[1] !== last[1]) ring.push([first[0], first[1]]);
+  return {
+    type: 'Feature',
+    properties: { id: way.id, color, selected: selected ? 1 : 0 },
+    geometry: { type: 'Polygon', coordinates: [ring] },
+  };
+}
+function lineFeature(way: OsmWay, coords: LonLat[], color: string, selected: boolean, width: number): object {
+  return {
+    type: 'Feature',
+    properties: { id: way.id, color, selected: selected ? 1 : 0, width },
+    geometry: { type: 'LineString', coordinates: coords },
+  };
+}
+function nodeFeature(node: OsmNode, pointObj: boolean, color: string, selected: boolean): object {
+  return {
+    type: 'Feature',
+    properties: { id: node.id, point: pointObj ? 1 : 0, color, selected: selected ? 1 : 0 },
+    geometry: { type: 'Point', coordinates: [node.lon, node.lat] },
+  };
+}
+function buildWorldFeatures() {
+  const polys: object[] = [];
+  const lines: object[] = [];
+  for (const way of data.ways.values()) {
+    if (isWayDeleted(way.id)) continue;
+    const coords = wayCoords(way);
+    if (coords.length < 2) continue;
+    const geom = geomForWay(way);
+    const color = colorForTags(geom, way.tags ?? {});
+    const sel = isSelected('way', way.id);
+    if (geom === 'area' && coords.length >= 3) {
+      polys.push(polyFeature(way, coords, color, sel));
+    } else {
+      const hw = way.tags?.highway === 'motorway' || way.tags?.highway === 'trunk' || way.tags?.highway === 'primary' ? 4.2
+        : way.tags?.highway === 'secondary' || way.tags?.highway === 'tertiary' ? 3.4
+        : way.tags?.highway === 'residential' ? 2.8 : 2;
+      lines.push(lineFeature(way, coords, color, sel, hw));
+    }
+  }
+  const nodes: object[] = [];
+  for (const node of data.nodes.values()) {
+    if (isNodeDeleted(node.id)) continue;
+    const preset = findMatchingPreset('point', node.tags ?? {});
+    const pointObj = !!preset || Object.keys(node.tags ?? {}).length > 0;
+    const color = preset ? preset.color : '#f8fafc';
+    nodes.push(nodeFeature(node, pointObj, color, isSelected('node', node.id)));
+  }
+  return { polys, lines, nodes };
+}
+function setSourceData(id: string, fc: { type: 'FeatureCollection'; features: object[] }): void {
+  const src = map.getSource(id) as GeoJSONSource | undefined;
+  if (src) src.setData(fc);
+}
+let refreshPending = false;
+function refreshWorld(): void {
+  if (!map.getSource('poly-fill')) { refreshPending = true; return; }
+  refreshPending = false;
+  const { polys, lines, nodes } = buildWorldFeatures();
+  setSourceData('poly-fill', featureCollection(polys));
+  setSourceData('lines', featureCollection(lines));
+  setSourceData('nodes', featureCollection(nodes));
+  refreshDraft();
+  refreshAim();
+}
+function scheduleRefresh(): void {
+  if (refreshPending) return;
+  refreshPending = true;
+  requestAnimationFrame(() => { refreshPending = false; refreshWorld(); });
+}
+function refreshDraft(): void {
+  if (!map.getSource('draft')) return;
+  const features: object[] = [];
+  const pts = draftPoints.slice();
+  if (drawGeom && drawGeom !== 'point' && pts.length > 0) {
+    const all = pts.concat([[aimLon, aimLat]]);
+    features.push({
+      type: 'Feature',
+      properties: { closed: drawGeom === 'area' ? 1 : 0 },
+      geometry: { type: 'LineString', coordinates: all },
+    });
+    if (drawGeom === 'area' && all.length >= 3) {
+      features.push({
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'Polygon', coordinates: [[...all, all[0]]] },
+      });
+    }
+  }
+  for (const pt of pts) {
+    features.push({ type: 'Feature', properties: { draftPoint: 1 }, geometry: { type: 'Point', coordinates: pt } });
+  }
+  setSourceData('draft', featureCollection(features));
+}
+function refreshAim(): void {
+  if (!map.getSource('aim')) return;
+  setSourceData('aim', featureCollection([
+    { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [aimLon, aimLat] } },
+  ]));
+}
+
+// ── Инициализация слоёв после загрузки карты ─────────────────────────────────
+map.on('load', () => {
+  const empty = featureCollection([]);
+  for (const id of ['poly-fill', 'lines', 'nodes', 'aim', 'draft']) {
+    map.addSource(id, { type: 'geojson', data: empty });
+  }
+  map.addLayer({ id: 'poly-fill', type: 'fill', source: 'poly-fill',
+    paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.3 } } as never);
+  map.addLayer({ id: 'poly-outline', type: 'line', source: 'poly-fill',
+    paint: { 'line-color': ['get', 'color'], 'line-width': 1.3, 'line-opacity': 0.85 } } as never);
+  map.addLayer({ id: 'poly-selected', type: 'line', source: 'poly-fill',
+    filter: ['==', ['get', 'selected'], 1] as never,
+    paint: { 'line-color': '#ffffff', 'line-width': 3.6, 'line-opacity': 1 } } as never);
+  map.addLayer({ id: 'lines-casing', type: 'line', source: 'lines',
+    layout: { 'line-cap': 'round', 'line-join': 'round' } as never,
+    paint: { 'line-color': '#0b1320', 'line-width': ['+', ['get', 'width'], 2.2] as never, 'line-opacity': 0.8 } } as never);
+  map.addLayer({ id: 'lines', type: 'line', source: 'lines',
+    layout: { 'line-cap': 'round', 'line-join': 'round' } as never,
+    paint: { 'line-color': ['get', 'color'], 'line-width': ['get', 'width'] as never, 'line-opacity': 0.95 } } as never);
+  map.addLayer({ id: 'lines-selected', type: 'line', source: 'lines',
+    filter: ['==', ['get', 'selected'], 1] as never,
+    layout: { 'line-cap': 'round', 'line-join': 'round' } as never,
+    paint: { 'line-color': '#ffffff', 'line-width': 5, 'line-opacity': 1 } } as never);
+  map.addLayer({ id: 'nodes-vertices', type: 'circle', source: 'nodes',
+    filter: ['==', ['get', 'point'], 0] as never,
+    paint: { 'circle-radius': 2.8, 'circle-color': '#f8fafc', 'circle-opacity': 0.78, 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 1 } } as never);
+  map.addLayer({ id: 'nodes-objects', type: 'circle', source: 'nodes',
+    filter: ['==', ['get', 'point'], 1] as never,
+    paint: { 'circle-radius': 5.5, 'circle-color': ['get', 'color'], 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 2 } } as never);
+  map.addLayer({ id: 'nodes-selected', type: 'circle', source: 'nodes',
+    filter: ['==', ['get', 'selected'], 1] as never,
+    paint: { 'circle-radius': 9, 'circle-color': 'rgba(255,255,255,0)', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 3 } } as never);
+  map.addLayer({ id: 'draft-fill', type: 'fill', source: 'draft',
+    filter: ['==', ['geometry-type'], 'Polygon'] as never,
+    paint: { 'fill-color': '#ffd84a', 'fill-opacity': 0.22 } } as never);
+  map.addLayer({ id: 'draft-line', type: 'line', source: 'draft',
+    filter: ['==', ['geometry-type'], 'LineString'] as never,
+    paint: { 'line-color': '#ffd84a', 'line-width': 3.5, 'line-dasharray': [1.5, 1.2] } } as never);
+  map.addLayer({ id: 'draft-points', type: 'circle', source: 'draft',
+    filter: ['has', 'draftPoint'] as never,
+    paint: { 'circle-radius': 5, 'circle-color': '#ffd84a', 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 2 } } as never);
+  map.addLayer({ id: 'aim-ring', type: 'circle', source: 'aim',
+    paint: { 'circle-radius': 11, 'circle-color': 'rgba(77,181,255,0.18)', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2.2 } } as never);
+  map.addLayer({ id: 'aim-dot', type: 'circle', source: 'aim',
+    paint: { 'circle-radius': 3.5, 'circle-color': '#4db5ff', 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 1.5 } } as never);
+  map.addLayer(characterLayer as never);
+  refreshWorld();
+  updateAimFromPointer();
+  updateCamera();
+  void ensureAreaAround(player.lon, player.lat);
+  if (!hasSavedCharacter) openCharacterModal(true);
+  updateSpeedButtons();
+  renderHistory();
+  renderSelectedPanel();
+  setStatus('WASD — идти, мышь — прицел, 1/2/3 — рисовать, пробел/клик — действие', false);
+});
+
+// ── Камера и прицел ──────────────────────────────────────────────────────────
+function updateCamera(): void {
+  const rad = (player.heading * Math.PI) / 180;
+  const aheadM = 4.4;
+  const centerLon = player.lon + (Math.sin(rad) * aheadM) / metersPerLon(player.lat);
+  const centerLat = player.lat + (Math.cos(rad) * aheadM) / M_PER_LAT;
+  map.jumpTo({ center: [centerLon, centerLat], bearing: player.heading, pitch: 62 });
+  coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
+}
+function updateAimFromPointer(): void {
+  try {
+    const ll = map.unproject([pointerPx.x, pointerPx.y]);
+    let dx = ll.lng - player.lon;
+    let dy = ll.lat - player.lat;
+    let distM = Math.hypot(dx * metersPerLon(player.lat), dy * M_PER_LAT);
+    if (distM > AIM_MAX_M) {
+      const k = AIM_MAX_M / distM;
+      dx *= k; dy *= k;
+      distM = AIM_MAX_M;
+    }
+    aimLon = player.lon + dx;
+    aimLat = player.lat + dy;
+  } catch { /* ignore */ }
+  refreshAim();
+  if (grabbedNodeId !== null) moveGrabbedNodeToAim();
+  if (drawGeom && drawGeom !== 'point') refreshDraft();
+}
+
+// ── Обратное геокодирование адреса ───────────────────────────────────────────
+function nearestRoadName(): string {
+  let bestDist = Infinity;
+  let bestName = '';
+  const latRad = (player.lat * Math.PI) / 180;
+  const kx = 111320 * Math.cos(latRad);
+  const ky = 110540;
+  for (const way of data.ways.values()) {
+    if (isWayDeleted(way.id) || !way.tags?.highway || !way.tags.name) continue;
+    if (['footway', 'path', 'steps', 'cycleway', 'service', 'track'].includes(way.tags.highway)) continue;
+    const coords = wayCoords(way);
+    for (let i = 1; i < coords.length; i++) {
+      const ax = (coords[i - 1][0] - player.lon) * kx;
+      const ay = (coords[i - 1][1] - player.lat) * ky;
+      const bx = (coords[i][0] - player.lon) * kx;
+      const by = (coords[i][1] - player.lat) * ky;
+      const dx = bx - ax, dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      const t = l2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / l2)) : 0;
+      const d = Math.hypot(ax + dx * t, ay + dy * t);
+      if (d < bestDist) { bestDist = d; bestName = way.tags.name; }
+    }
+  }
+  return bestDist < 120 ? bestName : '';
+}
+async function updateAddress(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && lastGeocodePoint) {
+    const moved = Math.hypot((player.lon - lastGeocodePoint[0]) * metersPerLon(player.lat), (player.lat - lastGeocodePoint[1]) * M_PER_LAT);
+    if (moved < 25 && now - lastGeocodeAt < 60000) return;
+  }
+  lastGeocodePoint = [player.lon, player.lat];
+  lastGeocodeAt = now;
+  const seq = ++geocodeSeq;
+  const fallback = nearestRoadName();
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    const url = 'https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&accept-language=ru&lat='
+      + player.lat.toFixed(6) + '&lon=' + player.lon.toFixed(6);
+    const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: controller.signal });
+    window.clearTimeout(timer);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const json = await res.json() as { address?: Record<string, string>; display_name?: string };
+    if (seq !== geocodeSeq) return;
+    const a = json.address ?? {};
+    const road = (a.road || a.pedestrian || a.footway || a.neighbourhood || '').trim();
+    const house = (a.house_number || '').trim();
+    const city = (a.city || a.town || a.village || a.county || '').trim();
+    if (road) {
+      addressEl.textContent = road + (house ? ', ' + house : '') + (city ? ' · ' + city : '');
+    } else if (json.display_name) {
+      addressEl.textContent = json.display_name.split(',').slice(0, 3).join(',');
+    } else {
+      addressEl.textContent = fallback || 'Адрес не определён';
+    }
+  } catch {
+    if (seq !== geocodeSeq) return;
+    const road = fallback || nearestRoadName();
+    addressEl.textContent = road || 'Адрес недоступен';
+  }
+}
+
+// ── История ──────────────────────────────────────────────────────────────────
+function pushHistory(label: string, undo: () => void, redo: () => void): void {
+  historyEntries.splice(historyIndex);
+  historyEntries.push({ label, undo, redo });
+  historyIndex = historyEntries.length;
+  if (historyEntries.length > 200) {
+    historyEntries.splice(0, historyEntries.length - 200);
+    historyIndex = historyEntries.length;
+  }
+  renderHistory();
+}
+function afterHistoryStep(): void {
+  scheduleRefresh();
+  renderSelectedPanel();
+  renderHistory();
+}
+function undo(): void {
+  if (historyIndex <= 0) return;
+  historyIndex--;
+  historyEntries[historyIndex].undo();
+  afterHistoryStep();
+  setStatus('Отменено: ' + historyEntries[historyIndex].label);
+}
+function redo(): void {
+  if (historyIndex >= historyEntries.length) return;
+  historyEntries[historyIndex].redo();
+  historyIndex++;
+  afterHistoryStep();
+  setStatus('Повторено: ' + historyEntries[historyIndex - 1].label);
+}
+function jumpHistory(target: number): void {
+  if (target < 0 || target > historyEntries.length) return;
+  while (historyIndex > target) {
+    historyIndex--;
+    historyEntries[historyIndex].undo();
+  }
+  while (historyIndex < target) {
+    historyEntries[historyIndex].redo();
+    historyIndex++;
+  }
+  afterHistoryStep();
+}
+function renderHistory(): void {
+  historyListEl.textContent = '';
+  undoBtn.disabled = historyIndex <= 0;
+  redoBtn.disabled = historyIndex >= historyEntries.length;
+  if (historyEntries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'history-empty';
+    empty.textContent = 'Пока пусто. Изменения появятся здесь.';
+    historyListEl.appendChild(empty);
+    return;
+  }
+  const start = Math.max(0, historyEntries.length - 80);
+  for (let i = historyEntries.length - 1; i >= start; i--) {
+    const entry = historyEntries[i];
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'history-item' + (i >= historyIndex ? ' done' : '') + (i === historyIndex - 1 ? ' current' : '');
+    row.style.borderLeftColor = MARKER_COLORS[i % MARKER_COLORS.length];
+    row.textContent = entry.label;
+    row.title = 'Перейти к этому шагу истории';
+    row.addEventListener('click', () => jumpHistory(i + 1));
+    historyListEl.appendChild(row);
+  }
+}
+
+// ── Левый список типов ───────────────────────────────────────────────────────
+function renderPresets(): void {
+  presetListEl.textContent = '';
+  const groups: Array<[GeomKind, string]> = [['point', 'Точки'], ['line', 'Линии'], ['area', 'Площади']];
+  for (const [geom, title] of groups) {
+    const head = document.createElement('div');
+    head.className = 'preset-group';
+    head.textContent = title + (drawGeom === geom ? ' · выбран' : '');
+    head.style.color = geom === 'point' ? 'var(--yellow)' : geom === 'line' ? 'var(--blue)' : 'var(--green)';
+    presetListEl.appendChild(head);
+    for (const preset of presetsForGeom(geom)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'preset-item' + (activePresetId === preset.id ? ' active' : '') + (drawGeom && drawGeom !== geom ? ' dim' : '');
+      btn.dataset.preset = preset.id;
+      btn.style.setProperty('--c', MARKER_COLORS[PRESETS.indexOf(preset) % MARKER_COLORS.length]);
+      btn.title = preset.label + ' · ' + Object.entries(preset.tags).map(([k, v]) => k + '=' + v).join(', ');
+      const icon = document.createElement('span');
+      icon.className = 'p-icon';
+      icon.textContent = preset.icon;
+      const text = document.createElement('span');
+      text.textContent = preset.label;
+      btn.append(icon, text);
+      btn.addEventListener('click', () => choosePreset(preset.id));
+      presetListEl.appendChild(btn);
+    }
+  }
+}
+function syncGeomButtons(): void {
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.geom-tab'))) {
+    btn.classList.toggle('active', btn.dataset.geom === drawGeom);
+  }
+  const moveBtn = $id<HTMLButtonElement>('tool-move');
+  if (moveBtn) moveBtn.classList.toggle('active', grabbedNodeId !== null);
+}
+function choosePreset(id: string): void {
+  const preset = PRESET_BY_ID.get(id);
+  if (!preset) return;
+  closeRing();
+  cancelDraft(true);
+  activePresetId = id;
+  drawGeom = preset.geom;
+  syncGeomButtons();
+  renderPresets();
+  setStatus(preset.icon + ' ' + preset.label + ': ' + (preset.geom === 'point'
+    ? 'кликните по земле или нажмите пробел — поставить точку'
+    : 'кликните/пробел — добавить вершину, Enter или двойной клик — закончить, Esc — отмена'));
+}
+function setDrawGeom(geom: GeomKind | null): void {
+  closeRing();
+  cancelDraft(true);
+  drawGeom = geom;
+  if (activePresetId) {
+    const preset = PRESET_BY_ID.get(activePresetId);
+    if (!preset || preset.geom !== geom) activePresetId = null;
+  }
+  syncGeomButtons();
+  renderPresets();
+  if (!geom) return;
+  if (activePresetId) {
+    const preset = PRESET_BY_ID.get(activePresetId)!;
+    setStatus('Режим: ' + preset.label + '. ' + (geom === 'point'
+      ? 'Кликните по земле или нажмите пробел — поставить точку'
+      : 'Кликайте/пробел — вершины, Enter или двойной клик — закончить, Esc — отмена'));
+  } else {
+    setStatus(geom === 'point' ? 'Выберите тип точки слева' : geom === 'line' ? 'Выберите тип линии слева' : 'Выберите тип площади слева');
+  }
+}
+
+// ── Выбранный объект: табличка тегов слева ───────────────────────────────────
+function renderSelectedPanel(): void {
+  if (!selection) {
+    selectedBoxEl.classList.add('hidden');
+    selectedTagsEl.textContent = '';
+    return;
+  }
+  const tags = selectedTags();
+  const geom = selection.geom;
+  const preset = findMatchingPreset(geom, tags);
+  selectedBoxEl.classList.remove('hidden');
+  selectedKindEl.textContent = selection.kind === 'node'
+    ? 'точка #' + selection.id
+    : (geom === 'area' ? 'площадь' : 'линия') + ' #' + selection.id;
+  selectedTagsEl.textContent = '';
+  const entries = Object.entries(tags);
+  if (entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'tag-empty';
+    empty.textContent = preset ? preset.label : 'Без тегов — выберите тип в ромашке или пресет слева';
+    selectedTagsEl.appendChild(empty);
+  }
+  for (const [key, value] of entries) {
+    const line = document.createElement('div');
+    line.className = 'tag-line';
+    const k = document.createElement('input');
+    k.className = 'tag-k';
+    k.value = key;
+    k.title = 'Ключ тега';
+    k.addEventListener('change', () => {
+      const newKey = k.value.trim();
+      if (!newKey || newKey === key) { k.value = key; return; }
+      renameSelectedTag(key, newKey);
+    });
+    const v = document.createElement('input');
+    v.className = 'tag-v';
+    v.value = value;
+    v.title = 'Значение тега';
+    v.addEventListener('change', () => setSelectedTagValue(key, v.value.trim(), 'тег ' + key + '=' + v.value.trim()));
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'tag-remove';
+    del.textContent = '×';
+    del.title = 'Удалить тег';
+    del.addEventListener('click', () => removeSelectedTag(key));
+    line.append(k, v, del);
+    selectedTagsEl.appendChild(line);
+  }
+}
+function mutateSelectedTags(historyLabel: string, mutate: (tags: Record<string, string>) => void): void {
+  const obj = selectedNode() ?? selectedWay();
+  if (!obj) return;
+  const before = { ...obj.tags };
+  const after = { ...before };
+  mutate(after);
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const apply = (tags: Record<string, string>) => {
+    const cur = selectedNode() ?? selectedWay();
+    if (!cur) return;
+    cur.tags = { ...tags };
+    if (selection!.kind === 'node') { if (cur.id > 0) dirtyNodes.add(cur.id); }
+    else if (cur.id > 0) dirtyWays.add(cur.id);
+    scheduleRefresh();
+    renderSelectedPanel();
+    renderRing();
+  };
+  apply(after);
+  pushHistory(historyLabel, () => apply(before), () => apply(after));
+}
+function setSelectedTagValue(key: string, value: string, label: string): void {
+  mutateSelectedTags(label, (tags) => {
+    if (value) tags[key] = value; else delete tags[key];
+  });
+}
+function removeSelectedTag(key: string): void {
+  mutateSelectedTags('удалён тег ' + key, (tags) => { delete tags[key]; });
+  closeRing();
+  renderRing();
+}
+function renameSelectedTag(oldKey: string, newKey: string): void {
+  mutateSelectedTags('тег ' + oldKey + ' → ' + newKey, (tags) => {
+    if (oldKey in tags) { tags[newKey] = tags[oldKey]; delete tags[oldKey]; }
+  });
+}
+function applyPresetToSelected(preset: Preset): void {
+  mutateSelectedTags('тип: ' + preset.label, (tags) => {
+    const keepName: Record<string, string> = {};
+    for (const [k, v] of Object.entries(tags)) if (k === 'name' || k.startsWith('name:')) keepName[k] = v;
+    for (const k of Object.keys(tags)) delete tags[k];
+    Object.assign(tags, preset.tags, keepName);
+  });
+}
+
+// ── Кольцевое меню ───────────────────────────────────────────────────────────
+type RingView = 'root' | 'presets' | 'values';
+interface RingState {
+  center: { x: number; y: number };
+  view: RingView;
+  valueKey?: string;
+  cameFromRoot?: boolean;
+}
+let ringState: RingState | null = null;
+
+function hideRingInfo(): void { ringInfoEl.classList.add('hidden'); }
+function closeRing(): void {
+  ringState = null;
+  ringMenuEl.classList.add('hidden');
+  ringMenuEl.textContent = '';
+  hideRingInfo();
+}
+function openRingScreenAt(x: number, y: number, view: RingView, valueKey?: string, cameFromRoot = false): void {
+  if (!selection) return;
+  ringState = { center: { x, y }, view, ...(valueKey ? { valueKey } : {}), cameFromRoot };
+  renderRing();
+}
+function openRingForSelection(clientX: number, clientY: number): void {
+  if (!selection) return;
+  const tags = selectedTags();
+  const anchor = selection.kind === 'node'
+    ? liveNodePoint(selection.id)
+    : (() => { const w = selectedWay(); if (!w) return null; const c = wayCoords(w); return c[Math.floor(c.length / 2)] ?? null; })();
+  const pt = anchor ? map.project(anchor) : { x: clientX, y: clientY };
+  const x = Math.max(60, Math.min(window.innerWidth - 60, pt.x));
+  const y = Math.max(60, Math.min(window.innerHeight - 60, pt.y));
+  const hasType = Object.keys(tags).length > 0;
+  openRingScreenAt(x, y, hasType ? 'root' : 'presets', undefined, !hasType);
+}
+function showRingInfo(item: { label: string; details: string[] }): void {
+  ringInfoEl.textContent = '';
+  const b = document.createElement('b');
+  b.textContent = item.label;
+  ringInfoEl.appendChild(b);
+  for (const line of item.details) {
+    const code = document.createElement('code');
+    code.textContent = line;
+    ringInfoEl.appendChild(code);
+  }
+  ringInfoEl.classList.remove('hidden');
+  if (!ringState) return;
+  const cx = ringState.center.x;
+  const cy = ringState.center.y;
+  const width = 230;
+  const x = cx > window.innerWidth / 2 ? Math.max(8, cx - 150 - width) : Math.min(window.innerWidth - width - 8, cx + 150);
+  ringInfoEl.style.left = Math.max(8, x) + 'px';
+  ringInfoEl.style.top = Math.max(8, Math.min(window.innerHeight - 100, cy - 34)) + 'px';
+}
+function renderRing(): void {
+  if (!ringState || !selection) { closeRing(); return; }
+  const { center, view } = ringState;
+  ringMenuEl.textContent = '';
+  ringMenuEl.classList.remove('hidden');
+  ringMenuEl.style.left = center.x + 'px';
+  ringMenuEl.style.top = center.y + 'px';
+  const geom = selection.geom;
+  const tags = selectedTags();
+  interface Item { icon: string; text?: string; label: string; details: string[]; color: string; action: () => void; extraClass?: string; }
+  const items: Item[] = [];
+  if (view === 'presets') {
+    const presets = presetsForGeom(geom);
+    presets.forEach((preset, i) => {
+      items.push({
+        icon: preset.icon,
+        label: preset.label,
+        details: Object.entries(preset.tags).map(([k, v]) => k + ' = ' + v),
+        color: MARKER_COLORS[i % MARKER_COLORS.length],
+        action: () => {
+          applyPresetToSelected(preset);
+          const tagsNow = selectedTags();
+          ringState = { center, view: Object.keys(tagsNow).length > 0 ? 'root' : 'presets', cameFromRoot: false };
+          renderRing();
+        },
+      });
+    });
+    if (ringState.cameFromRoot || Object.keys(tags).length > 0) {
+      items.push({
+        icon: '↩', label: 'Назад', details: [], color: 'var(--blue)', extraClass: 'back',
+        action: () => { ringState = { center, view: 'root', cameFromRoot: false }; renderRing(); },
+      });
+    }
+  } else if (view === 'root') {
+    const entries = Object.entries(tags).slice(0, 9);
+    entries.forEach(([key, value], i) => {
+      items.push({
+        icon: iconForTagKey(key),
+        label: key + ' = ' + value,
+        details: [key + ' = ' + value],
+        color: MARKER_COLORS[(i + 1) % MARKER_COLORS.length],
+        action: () => {
+          if (selection && selection.geom === 'point' && key === 'highway' && ['crossing', 'traffic_signals', 'stop', 'give_way', 'bus_stop', 'street_lamp'].includes(value)) {
+            // всё равно показываем значения
+          }
+          ringState = { center, view: 'values', valueKey: key };
+          renderRing();
+        },
+      });
+    });
+    items.push({
+      icon: '⟳', label: 'Сменить тип', details: ['Выбрать другой пресет объекта'], color: 'var(--orange)', extraClass: 'change-type',
+      action: () => { ringState = { center, view: 'presets', cameFromRoot: true }; renderRing(); },
+    });
+  } else if (view === 'values' && ringState.valueKey) {
+    const key = ringState.valueKey;
+    const current = tags[key] ?? '';
+    const values = tagValuesFor(geom, key, current);
+    values.forEach((entry, i) => {
+      items.push({
+        icon: iconForTagValue(key, entry.value),
+        text: entry.value.length <= 7 ? entry.value : undefined,
+        label: entry.label + ' · ' + key + ' = ' + entry.value,
+        details: [key + ' = ' + entry.value, entry.label],
+        color: MARKER_COLORS[i % MARKER_COLORS.length],
+        action: () => {
+          setSelectedTagValue(key, entry.value, key + ' = ' + entry.value);
+          ringState = { center, view: 'root' };
+          renderRing();
+        },
+      });
+    });
+    items.push({
+      icon: '↩', label: 'Назад', details: [], color: 'var(--blue)', extraClass: 'back',
+      action: () => { ringState = { center, view: 'root' }; renderRing(); },
+    });
+  }
+  const centerDot = document.createElement('div');
+  centerDot.className = 'ring-center';
+  ringMenuEl.appendChild(centerDot);
+  const n = items.length;
+  const radius = n <= 4 ? 68 : n <= 7 ? 82 : n <= 10 ? 96 : 108;
+  items.forEach((item, index) => {
+    const angle = -Math.PI / 2 + (index * Math.PI * 2) / Math.max(1, n);
+    const bx = Math.round(Math.cos(angle) * radius);
+    const by = Math.round(Math.sin(angle) * radius);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ring-petal' + (item.extraClass ? ' ' + item.extraClass : '');
+    btn.style.left = bx + 'px';
+    btn.style.top = by + 'px';
+    if (item.color.startsWith('var(')) btn.style.setProperty('--c', item.color); else btn.style.setProperty('--c', item.color);
+    btn.title = item.label;
+    const ic = document.createElement('span');
+    ic.textContent = item.icon;
+    btn.appendChild(ic);
+    if (item.text) {
+      const tx = document.createElement('span');
+      tx.className = 'petal-text';
+      tx.textContent = item.text;
+      btn.appendChild(tx);
+    }
+    btn.addEventListener('mouseenter', () => showRingInfo({ label: item.label, details: item.details }));
+    btn.addEventListener('mouseleave', hideRingInfo);
+    btn.addEventListener('click', (event) => { event.stopPropagation(); item.action(); });
+    ringMenuEl.appendChild(btn);
+  });
+  hideRingInfo();
+}
+
+// ── Выделение и попадания по карте ───────────────────────────────────────────
+function selectObject(kind: SelKind, id: number, openRing = true, clientX?: number, clientY?: number): void {
+  if (kind === 'node') {
+    const node = data.nodes.get(id);
+    if (!node || isNodeDeleted(id)) return;
+    selection = { kind, id, geom: geomForNode(node) };
+  } else {
+    const way = data.ways.get(id);
+    if (!way || isWayDeleted(id)) return;
+    selection = { kind, id, geom: geomForWay(way) };
+  }
+  drawGeom = null;
+  cancelDraft(true);
+  syncGeomButtons();
+  renderPresets();
+  renderSelectedPanel();
+  scheduleRefresh();
+  if (openRing) {
+    const pt = clientX !== undefined && clientY !== undefined ? { x: clientX, y: clientY } : null;
+    if (pt) openRingForSelection(pt.x, pt.y);
+    else {
+      const objPt = selection.kind === 'node' ? liveNodePoint(selection.id) : (() => { const w = selectedWay(); const c = w ? wayCoords(w) : []; return c[0] ?? null; })();
+      const p = objPt ? map.project(objPt) : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+      openRingScreenAt(p.x, p.y, Object.keys(selectedTags()).length > 0 ? 'root' : 'presets');
+    }
+  } else closeRing();
+}
+function clearSelection(): void {
+  selection = null;
+  closeRing();
+  renderSelectedPanel();
+  scheduleRefresh();
+}
+function nearestNodeAtScreen(x: number, y: number, maxPx: number): OsmNode | null {
+  const box: [[number, number], [number, number]] = [[x - maxPx, y - maxPx], [x + maxPx, y + maxPx]];
+  const feats = map.queryRenderedFeatures(box, { layers: ['nodes-vertices', 'nodes-objects'] });
+  let best: OsmNode | null = null;
+  let bestD = maxPx;
+  for (const f of feats) {
+    const id = Number((f.properties as { id?: number } | null)?.id);
+    if (!Number.isFinite(id)) continue;
+    const node = data.nodes.get(id);
+    if (!node || isNodeDeleted(id)) continue;
+    const p = map.project([node.lon, node.lat]);
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d <= bestD) { bestD = d; best = node; }
+  }
+  return best;
+}
+function nearestNodeToAim(maxMeters: number): OsmNode | null {
+  let best: OsmNode | null = null;
+  let bestDist = maxMeters;
+  for (const node of data.nodes.values()) {
+    if (isNodeDeleted(node.id)) continue;
+    const d = Math.hypot((node.lon - aimLon) * metersPerLon(player.lat), (node.lat - aimLat) * M_PER_LAT);
+    if (d < bestDist) { bestDist = d; best = node; }
+  }
+  return best;
+}
+function wayAtScreen(x: number, y: number): { id: number; geom: GeomKind } | null {
+  const feats = map.queryRenderedFeatures([x, y], { layers: ['lines', 'poly-fill'] });
+  for (const f of feats) {
+    const id = Number((f.properties as { id?: number } | null)?.id);
+    if (!Number.isFinite(id)) continue;
+    const way = data.ways.get(id);
+    if (!way || isWayDeleted(id)) continue;
+    return { id, geom: geomForWay(way) };
+  }
+  return null;
+}
+
+// ── Перетаскивание узла (Space / M / зажатая ЛКМ) ───────────────────────────
+function startGrab(nodeId: number, source: 'space' | 'mouse' | 'move'): void {
+  const node = data.nodes.get(nodeId);
+  if (!node) return;
+  grabbedNodeId = nodeId;
+  grabOldPoint = [node.lon, node.lat];
+  grabSource = source;
+  closeRing();
+  drawGeom = null;
+  cancelDraft(true);
+  syncGeomButtons();
+  renderPresets();
+  setStatus('Держим точку #' + nodeId + ': ведите мышью или WASD, пробел/клик/M — отпустить');
+  moveGrabbedNodeToAim();
+}
+function moveGrabbedNodeToAim(): void {
+  if (grabbedNodeId === null) return;
+  const node = data.nodes.get(grabbedNodeId);
+  if (!node) return;
+  node.lon = aimLon;
+  node.lat = aimLat;
+  if (node.id > 0) dirtyNodes.add(node.id);
+  else newNodes.add(node.id);
+  scheduleRefresh();
+  const pt = map.project([node.lon, node.lat]);
+  if (ringState) { ringState.center = { x: pt.x, y: pt.y }; ringMenuEl.style.left = pt.x + 'px'; ringMenuEl.style.top = pt.y + 'px'; }
+}
+function endGrab(): void {
+  if (grabbedNodeId === null) return;
+  const id = grabbedNodeId;
+  const node = data.nodes.get(id);
+  const oldPoint = grabOldPoint;
+  grabbedNodeId = null;
+  grabOldPoint = null;
+  if (!node || !oldPoint) { syncGeomButtons(); return; }
+  const newPoint: LonLat = [node.lon, node.lat];
+  const moved = Math.hypot((newPoint[0] - oldPoint[0]) * metersPerLon(player.lat), (newPoint[1] - oldPoint[1]) * M_PER_LAT) > 0.02;
+  const applyPoint = (pt: LonLat): void => {
+    const n = data.nodes.get(id);
+    if (!n) return;
+    n.lon = pt[0]; n.lat = pt[1];
+    if (id > 0) dirtyNodes.add(id); else newNodes.add(id);
+    scheduleRefresh();
+    renderSelectedPanel();
+  };
+  if (moved) {
+    pushHistory('перенос точки #' + id, () => applyPoint(oldPoint), () => applyPoint(newPoint));
+    setStatus('Точка #' + id + ' перенесена');
+  }
+  syncGeomButtons();
+  renderSelectedPanel();
+}
+
+// ── Создание и удаление объектов ─────────────────────────────────────────────
+function addDraftPoint(): void {
+  if (!drawGeom) { setStatus('Сначала выберите тип объекта слева или нажмите 1/2/3', true); return; }
+  if (!activePresetId) { setStatus('Без типа объекта нельзя — выберите тип слева', true); return; }
+  const preset = PRESET_BY_ID.get(activePresetId);
+  if (!preset || preset.geom !== drawGeom) { setStatus('Выберите тип объекта слева', true); return; }
+  if (drawGeom === 'point') { createPointObject(preset, aimLon, aimLat); return; }
+  draftPoints.push([aimLon, aimLat]);
+  refreshDraft();
+  const minPts = drawGeom === 'area' ? 3 : 2;
+  setStatus('Вершин: ' + draftPoints.length + (draftPoints.length >= minPts ? ' · Enter/двойной клик — закончить' : ' · нужно ещё ' + (minPts - draftPoints.length)));
+}
+function finishDraft(): void {
+  if (!drawGeom || drawGeom === 'point') return;
+  const preset = activePresetId ? PRESET_BY_ID.get(activePresetId) : null;
+  if (!preset || preset.geom !== drawGeom) { setStatus('Без типа объекта нельзя — выберите тип слева', true); return; }
+  const minPts = drawGeom === 'area' ? 3 : 2;
+  if (draftPoints.length < minPts) { setStatus('Слишком мало вершин: нужно минимум ' + minPts, true); return; }
+  createWayObject(preset, draftPoints.slice(), drawGeom === 'area');
+  draftPoints = [];
+  refreshDraft();
+  activePresetId = activePresetId; // остаёмся в режиме, можно рисовать дальше
+  setStatus('Объект «' + preset.label + '» создан · можно рисовать следующий или Esc');
+}
+function cancelDraft(silent = false): void {
+  if (draftPoints.length === 0 && !drawGeom) return;
+  draftPoints = [];
+  refreshDraft();
+  if (!silent) {
+    if (!drawGeom) return;
+    drawGeom = null;
+    syncGeomButtons();
+    renderPresets();
+    setStatus('Рисование отменено');
+  }
+}
+function createPointObject(preset: Preset, lon: number, lat: number): void {
+  const id = nextNodeId--;
+  const node: OsmNode = { type: 'node', id, version: 0, lat, lon, tags: { ...preset.tags } };
+  data.nodes.set(id, node);
+  newNodes.add(id);
+  const undo = (): void => { deletedNodes.add(id); scheduleRefresh(); if (selection && selection.kind === 'node' && selection.id === id) clearSelection(); };
+  const redo = (): void => { deletedNodes.delete(id); newNodes.add(id); scheduleRefresh(); };
+  // Для новой точки проще удалять из data, а не помечать deleted (в экспорт не попадёт)
+  const removeNew = (): void => { data.nodes.delete(id); newNodes.delete(id); scheduleRefresh(); if (selection && selection.kind === 'node' && selection.id === id) clearSelection(); };
+  const restoreNew = (): void => { data.nodes.set(id, node); newNodes.add(id); scheduleRefresh(); };
+  pushHistory('новая точка: ' + preset.label, removeNew, restoreNew);
+  void undo; void redo;
+  refreshWorld();
+  selectObject('node', id, true);
+  setStatusTextPreset(preset);
+}
+function setStatusTextPreset(preset: Preset): void {
+  setStatus(preset.icon + ' ' + preset.label + ' — создано');
+}
+function createWayObject(preset: Preset, points: LonLat[], area: boolean): void {
+  const wayId = nextWayId--;
+  const nodeIds: number[] = [];
+  const createdNodes: OsmNode[] = [];
+  for (const pt of points) {
+    const id = nextNodeId--;
+    const node: OsmNode = { type: 'node', id, version: 0, lat: pt[1], lon: pt[0], tags: {} };
+    data.nodes.set(id, node);
+    newNodes.add(id);
+    createdNodes.push(node);
+    nodeIds.push(id);
+  }
+  if (area && nodeIds.length > 0) nodeIds.push(nodeIds[0]);
+  const way: OsmWay = { type: 'way', id: wayId, version: 0, nodes: nodeIds, tags: { ...preset.tags } };
+  data.ways.set(wayId, way);
+  newWays.add(wayId);
+  const removeNew = (): void => {
+    data.ways.delete(wayId); newWays.delete(wayId);
+    for (const n of createdNodes) { data.nodes.delete(n.id); newNodes.delete(n.id); }
+    if (selection && selection.kind === 'way' && selection.id === wayId) clearSelection();
+    scheduleRefresh();
+  };
+  const restoreNew = (): void => {
+    for (const n of createdNodes) { data.nodes.set(n.id, n); newNodes.add(n.id); }
+    data.ways.set(wayId, way); newWays.add(wayId);
+    scheduleRefresh();
+  };
+  pushHistory((area ? 'новая площадь: ' : 'новая линия: ') + preset.label, removeNew, restoreNew);
+  refreshWorld();
+  selectObject('way', wayId, true);
+  setStatus((area ? 'Площадь' : 'Линия') + ' «' + preset.label + '» создана');
+}
+function deleteSelected(): void {
+  if (grabbedNodeId !== null) return;
+  if (!selection) { setStatus('Ничего не выбрано', true); return; }
+  const sel = selection;
+  if (sel.kind === 'node') deleteNodeById(sel.id);
+  else deleteWayById(sel.id);
+}
+function deleteNodeById(id: number): void {
+  const node = data.nodes.get(id);
+  if (!node) return;
+  if (id < 0) {
+    // Новая точка: убираем из данных и из way (если была вершиной)
+    const affected: Array<{ way: OsmWay; oldNodes: number[] }> = [];
+    for (const way of data.ways.values()) {
+      if (way.nodes.includes(id)) affected.push({ way, oldNodes: way.nodes.slice() });
+    }
+    const apply = (): void => {
+      for (const a of affected) {
+        const w = data.ways.get(a.way.id);
+        if (!w) continue;
+        w.nodes = w.nodes.filter((n) => n !== id);
+        if (w.id > 0) dirtyWays.add(w.id);
+      }
+      data.nodes.delete(id); newNodes.delete(id);
+      if (selection && selection.kind === 'node' && selection.id === id) clearSelection();
+      scheduleRefresh();
+    };
+    const undo = (): void => {
+      data.nodes.set(id, node); newNodes.add(id);
+      for (const a of affected) {
+        const w = data.ways.get(a.way.id);
+        if (!w) continue;
+        w.nodes = a.oldNodes.slice();
+      }
+      scheduleRefresh();
+    };
+    apply();
+    pushHistory('удаление точки #' + id, undo, apply);
+    return;
+  }
+  const affected: Array<{ way: OsmWay; oldNodes: number[] }> = [];
+  for (const way of data.ways.values()) {
+    if (way.nodes.includes(id)) affected.push({ way, oldNodes: way.nodes.slice() });
+  }
+  const beforeTags = { ...node.tags };
+  const apply = (): void => {
+    for (const a of affected) {
+      const w = data.ways.get(a.way.id);
+      if (!w) continue;
+      w.nodes = w.nodes.filter((n) => n !== id);
+      if (w.id > 0) dirtyWays.add(w.id);
+    }
+    deletedNodes.add(id);
+    if (selection && selection.kind === 'node' && selection.id === id) clearSelection();
+    scheduleRefresh();
+  };
+  const undo = (): void => {
+    deletedNodes.delete(id);
+    node.tags = { ...beforeTags };
+    for (const a of affected) {
+      const w = data.ways.get(a.way.id);
+      if (!w) continue;
+      w.nodes = a.oldNodes.slice();
+      if (w.id > 0) dirtyWays.add(w.id);
+    }
+    scheduleRefresh();
+  };
+  apply();
+  pushHistory('удаление точки #' + id, undo, apply);
+  setStatus('Точка #' + id + ' удалена (Ctrl+Z — вернуть)');
+}
+function deleteWayById(id: number): void {
+  const way = data.ways.get(id);
+  if (!way) return;
+  if (id < 0) {
+    const apply = (): void => {
+      data.ways.delete(id); newWays.delete(id);
+      if (selection && selection.kind === 'way' && selection.id === id) clearSelection();
+      scheduleRefresh();
+    };
+    const undo = (): void => { data.ways.set(id, way); newWays.add(id); scheduleRefresh(); };
+    apply();
+    pushHistory('удаление линии/площади #' + id, undo, apply);
+    return;
+  }
+  const apply = (): void => {
+    deletedWays.add(id);
+    if (selection && selection.kind === 'way' && selection.id === id) clearSelection();
+    scheduleRefresh();
+  };
+  const undo = (): void => { deletedWays.delete(id); scheduleRefresh(); };
+  apply();
+  pushHistory('удаление линии/площади #' + id, undo, apply);
+  setStatus('Объект #' + id + ' удалён (Ctrl+Z — вернуть)');
+}
+
+// ── Движение выбранной точки по M ───────────────────────────────────────────
+function moveSelectedByKey(): void {
+  if (grabbedNodeId !== null) { endGrab(); return; }
+  if (!selection) { setStatus('Сначала выберите объект', true); return; }
+  if (selection.kind === 'node') { startGrab(selection.id, 'move'); return; }
+  const way = selectedWay();
+  if (!way) return;
+  let bestId: number | null = null;
+  let bestD = Infinity;
+  for (const nodeId of way.nodes) {
+    const node = data.nodes.get(nodeId);
+    if (!node || isNodeDeleted(nodeId)) continue;
+    const d = Math.hypot((node.lon - aimLon) * metersPerLon(player.lat), (node.lat - aimLat) * M_PER_LAT);
+    if (d < bestD) { bestD = d; bestId = nodeId; }
+  }
+  if (bestId === null) { setStatus('У этого объекта нет вершин', true); return; }
+  startGrab(bestId, 'move');
+}
+
+// ── Экспорт .osm ─────────────────────────────────────────────────────────────
+function escapeXml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function tagsXml(tags: Record<string, string>, indent = '    '): string {
+  return Object.entries(tags).filter(([k]) => k.trim() !== '').map(([k, v]) => indent + '<tag k="' + escapeXml(k) + '" v="' + escapeXml(v) + '"/>\n').join('');
+}
+function hasAnyChanges(): boolean {
+  return dirtyNodes.size + dirtyWays.size + newNodes.size + newWays.size + deletedNodes.size + deletedWays.size > 0;
+}
+function buildOsmXml(): string {
+  let xml = '<?xml version="1.0" encoding="UTF-8"?>\n';
+  xml += '<osm version="0.6" generator="osm-street-walker">\n';
+  // Узлы: новые, изменённые, удалённые
+  for (const id of newNodes) {
+    if (deletedNodes.has(id)) continue;
+    const node = data.nodes.get(id);
+    if (!node) continue;
+    xml += '  <node id="' + id + '" version="0" lat="' + node.lat.toFixed(7) + '" lon="' + node.lon.toFixed(7) + '">\n';
+    xml += tagsXml(node.tags ?? {});
+    xml += '  </node>\n';
+  }
+  for (const id of dirtyNodes) {
+    if (id < 0 || deletedNodes.has(id)) continue;
+    const node = data.nodes.get(id);
+    if (!node) continue;
+    xml += '  <node id="' + id + '" version="' + node.version + '" action="modify" lat="' + node.lat.toFixed(7) + '" lon="' + node.lon.toFixed(7) + '">\n';
+    xml += tagsXml(node.tags ?? {});
+    xml += '  </node>\n';
+  }
+  for (const id of deletedNodes) {
+    if (id < 0) continue;
+    const node = data.nodes.get(id);
+    if (!node) continue;
+    xml += '  <node id="' + id + '" version="' + node.version + '" action="delete"/>\n';
+  }
+  // Линии и площади
+  for (const id of newWays) {
+    if (deletedWays.has(id)) continue;
+    const way = data.ways.get(id);
+    if (!way) continue;
+    xml += '  <way id="' + id + '" version="0">\n';
+    for (const nodeId of way.nodes) xml += '    <nd ref="' + nodeId + '"/>\n';
+    xml += tagsXml(way.tags ?? {});
+    xml += '  </way>\n';
+  }
+  for (const id of dirtyWays) {
+    if (id < 0 || deletedWays.has(id)) continue;
+    const way = data.ways.get(id);
+    if (!way) continue;
+    xml += '  <way id="' + id + '" version="' + way.version + '" action="modify">\n';
+    for (const nodeId of way.nodes) xml += '    <nd ref="' + nodeId + '"/>\n';
+    xml += tagsXml(way.tags ?? {});
+    xml += '  </way>\n';
+  }
+  for (const id of deletedWays) {
+    if (id < 0) continue;
+    const way = data.ways.get(id);
+    if (!way) continue;
+    xml += '  <way id="' + id + '" version="' + way.version + '" action="delete"/>\n';
+  }
+  xml += '</osm>\n';
+  return xml;
+}
+function exportOsm(): void {
+  if (!hasAnyChanges()) { setStatus('Нет изменений для экспорта', true); return; }
+  const xml = buildOsmXml();
+  const blob = new Blob([xml], { type: 'application/xml' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'street-changes.osm';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  setStatus('Экспортировано: street-changes.osm');
+}
+
+// ── Персонаж: модалка и превью ───────────────────────────────────────────────
+const PALETTES: Record<string, string[]> = {
+  skin: ['#f2c9a5', '#e8b48a', '#c98d5f', '#8d5a3a', '#6b442a', '#ffd9c0'],
+  arms: ['#f2c9a5', '#e8b48a', '#c98d5f', '#8d5a3a', '#6b442a', '#ffd9c0', '#ffd84a', '#4db5ff', '#ff7ad9', '#5be37f'],
+  legs: ['#2b4c7e', '#1f2937', '#5b3a29', '#3b6e4c', '#7c3aed', '#e0483e', '#ffd23f', '#f8fafc'],
+  torso: ['#e0483e', '#4db5ff', '#5be37f', '#ffd23f', '#ff7ad9', '#b589ff', '#ffa63d', '#f8fafc'],
+  cap: ['#ffd23f', '#ff5d6c', '#4db5ff', '#5be37f', '#ff7ad9', '#b589ff', '#f8fafc', '#1f2937'],
+  hair: ['#4a3728', '#1f1a17', '#b45309', '#eab308', '#d97706', '#7c3aed', '#f472b6', '#e5e7eb'],
+  skirt: ['#7c3aed', '#ff5d6c', '#4db5ff', '#5be37f', '#ffd23f', '#ff7ad9', '#f8fafc'],
+};
+let editingChar: CharacterConfig = { ...characterConfig };
+function drawCharPreview(cfg: CharacterConfig): void {
+  const ctx = charPreviewEl.getContext('2d');
+  if (!ctx) return;
+  const W = charPreviewEl.width, H = charPreviewEl.height;
+  ctx.clearRect(0, 0, W, H);
+  const cx = W / 2;
+  const line = (x1: number, y1: number, x2: number, y2: number, color: string, width = 10): void => {
+    ctx.strokeStyle = '#0b1320'; ctx.lineWidth = width + 5; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  };
+  // голова
+  ctx.fillStyle = '#0b1320'; ctx.beginPath(); ctx.arc(cx, 44, 20, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = cfg.skin; ctx.beginPath(); ctx.arc(cx, 44, 17, 0, Math.PI * 2); ctx.fill();
+  if (cfg.gender === 'girl') {
+    ctx.fillStyle = cfg.hair; ctx.beginPath(); ctx.arc(cx, 39, 18, Math.PI, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(cx - 18, 48, 7, 13, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(cx + 18, 48, 7, 13, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  // кепка
+  ctx.fillStyle = '#0b1320'; ctx.beginPath(); ctx.ellipse(cx, 29, 20, 10, 0, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = cfg.cap; ctx.beginPath(); ctx.ellipse(cx, 30, 16, 8, 0, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = cfg.cap; ctx.fillRect(cx + 2, 28, 22, 6);
+  // туловище
+  line(cx, 82, cx, 125, cfg.torso, 20);
+  // руки
+  if (cfg.gender === 'girl') { ctx.fillStyle = cfg.skirt; ctx.beginPath(); ctx.moveTo(cx - 26, 120); ctx.lineTo(cx + 26, 120); ctx.lineTo(cx + 34, 150); ctx.lineTo(cx - 34, 150); ctx.closePath(); ctx.fill(); ctx.strokeStyle = '#0b1320'; ctx.lineWidth = 4; ctx.stroke(); }
+  line(cx - 10, 86, cx - 34, 126, cfg.arms, 8);
+  line(cx + 10, 86, cx + 34, 126, cfg.arms, 8);
+  // ноги
+  line(cx - 9, 128, cx - 18, 186, cfg.legs, 10);
+  line(cx + 9, 128, cx + 18, 186, cfg.legs, 10);
+}
+function renderCharForm(): void {
+  charFormEl.textContent = '';
+  const addRow = (label: string, control: HTMLElement): void => {
+    const row = document.createElement('div');
+    row.className = 'char-row';
+    const lab = document.createElement('div');
+    lab.className = 'row-label';
+    lab.textContent = label;
+    row.append(lab, control);
+    charFormEl.appendChild(row);
+  };
+  const genderRow = document.createElement('div');
+  genderRow.className = 'gender-row';
+  for (const [g, text] of [['boy', '👦 Мальчик'], ['girl', '👧 Девочка']] as Array<[CharacterConfig['gender'], string]>) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'gender-btn' + (editingChar.gender === g ? ' active' : '');
+    b.dataset.gender = g;
+    b.textContent = text;
+    b.addEventListener('click', () => { editingChar.gender = g; renderCharForm(); drawCharPreview(editingChar); characterLayer.setConfig(editingChar); });
+    genderRow.appendChild(b);
+  }
+  addRow('Пол', genderRow);
+  const swatchRow = (field: keyof Omit<CharacterConfig, 'gender'>, label: string): void => {
+    const wrap = document.createElement('div');
+    wrap.className = 'swatches';
+    for (const color of PALETTES[field]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'swatch' + (editingChar[field].toLowerCase() === color.toLowerCase() ? ' active' : '');
+      b.style.background = color;
+      b.title = color;
+      b.addEventListener('click', () => {
+        editingChar[field] = color;
+        renderCharForm();
+        drawCharPreview(editingChar);
+        characterLayer.setConfig(editingChar);
+      });
+      wrap.appendChild(b);
+    }
+    addRow(label, wrap);
+  };
+  swatchRow('skin', 'Цвет кожи');
+  swatchRow('arms', 'Цвет рук');
+  swatchRow('legs', 'Цвет ног');
+  swatchRow('torso', 'Цвет туловища');
+  swatchRow('cap', 'Цвет кепочки');
+  if (editingChar.gender === 'girl') {
+    swatchRow('hair', 'Цвет волос');
+    swatchRow('skirt', 'Цвет юбки');
+  }
+  drawCharPreview(editingChar);
+}
+function openCharacterModal(force: boolean): void {
+  editingChar = { ...characterConfig };
+  closeRing();
+  cancelDraft(true);
+  charModalEl.classList.remove('hidden');
+  $id('char-cancel').classList.toggle('hidden', force || !hasSavedCharacter);
+  $id('char-title').textContent = force ? 'Выбери человечка' : 'Настройка человечка';
+  $id('char-hint').textContent = force ? 'Цвета можно будет поменять в любой момент кнопкой 🧍 слева.' : 'Цвета применяются сразу; «Отмена» вернёт прежние.';
+  renderCharForm();
+  characterLayer.setConfig(editingChar);
+}
+function closeCharacterModal(save: boolean): void {
+  if (save) {
+    characterConfig = { ...editingChar };
+    localStorage.setItem(CHAR_KEY, JSON.stringify(characterConfig));
+    hasSavedCharacter = true;
+    characterLayer.setConfig(characterConfig);
+    setStatus('Человечек готов! WASD — идти, мышь — прицел, 1/2/3 — рисовать');
+  } else {
+    characterLayer.setConfig(characterConfig);
+  }
+  charModalEl.classList.add('hidden');
+}
+
+// ── Управление движением и цикл анимации ─────────────────────────────────────
+let lastFrame = performance.now();
+let lastAddressMove: LonLat = [player.lon, player.lat];
+function frame(now: number): void {
+  const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+  lastFrame = now;
+  const modalOpen = !charModalEl.classList.contains('hidden');
+  const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement;
+  let moving = false;
+  if (!modalOpen && !typing) {
+    const forward = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+    const turn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+    if (turn !== 0) {
+      player.heading = (player.heading + turn * TURN_SPEED * dt + 360) % 360;
+      updateCamera();
+    }
+    if (forward !== 0) {
+      const dist = forward * BASE_SPEED * speedMul * dt;
+      const rad = (player.heading * Math.PI) / 180;
+      player.lon += (Math.sin(rad) * dist) / metersPerLon(player.lat);
+      player.lat += (Math.cos(rad) * dist) / M_PER_LAT;
+      moving = true;
+      walkPhase += dt * (7.5 + speedMul * 2.2);
+      updateCamera();
+      if (!lastLoadPoint || Math.hypot((player.lon - lastLoadPoint[0]) * metersPerLon(player.lat), (player.lat - lastLoadPoint[1]) * M_PER_LAT) > 120) {
+        if (!loadingArea) void ensureAreaAround(player.lon, player.lat);
+      }
+      if (Math.hypot((player.lon - lastAddressMove[0]) * metersPerLon(player.lat), (player.lat - lastAddressMove[1]) * M_PER_LAT) > 25) {
+        lastAddressMove = [player.lon, player.lat];
+        void updateAddress();
+      }
+    }
+  } else {
+    walkPhase += dt * 1.5;
+  }
+  // прицел всегда привязан к курсору и не дальше AIM_MAX_M от человечка
+  updateAimFromPointer();
+  characterLayer.setPose(player.lon, player.lat, (player.heading * Math.PI) / 180, walkPhase, moving);
+  coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
+  map.triggerRepaint();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ── Ввод: клавиатура ─────────────────────────────────────────────────────────
+function isTypingTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target instanceof HTMLElement && target.isContentEditable);
+}
+window.addEventListener('keydown', (event) => {
+  if (charModalEl.classList.contains('hidden') === false) {
+    if (event.key === 'Escape' && hasSavedCharacter) closeCharacterModal(false);
+    return;
+  }
+  if (isTypingTarget(event.target)) return;
+  if (event.code === 'KeyW' || event.code === 'KeyA' || event.code === 'KeyS' || event.code === 'KeyD'
+      || event.code === 'ArrowUp' || event.code === 'ArrowDown' || event.code === 'ArrowLeft' || event.code === 'ArrowRight') {
+    keys.add(event.code);
+    event.preventDefault();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.code === 'KeyZ') {
+    event.preventDefault();
+    if (event.shiftKey) redo(); else undo();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && (event.code === 'KeyY')) {
+    event.preventDefault();
+    redo();
+    return;
+  }
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (event.code === 'Digit1' || event.key === '1') { event.preventDefault(); setDrawGeom('point'); return; }
+  if (event.code === 'Digit2' || event.key === '2') { event.preventDefault(); setDrawGeom('line'); return; }
+  if (event.code === 'Digit3' || event.key === '3') { event.preventDefault(); setDrawGeom('area'); return; }
+  if (event.code === 'Space') {
+    event.preventDefault();
+    if (drawGeom) { addDraftPoint(); return; }
+    if (grabbedNodeId !== null) { endGrab(); return; }
+    const node = nearestNodeToAim(5);
+    if (node) startGrab(node.id, 'space');
+    else setStatus('Рядом с прицелом нет точки (подойдите ближе или наведите прицел)', true);
+    return;
+  }
+  if (event.key === 'Enter') {
+    if (drawGeom && drawGeom !== 'point') { event.preventDefault(); finishDraft(); }
+    return;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    if (grabbedNodeId !== null) { endGrab(); return; }
+    if (draftPoints.length > 0) { cancelDraft(); return; }
+    if (ringState) { closeRing(); return; }
+    if (selection) { clearSelection(); return; }
+    if (drawGeom || activePresetId) { setDrawGeom(null); activePresetId = null; renderPresets(); setStatus('Режим рисования выключен'); return; }
+    return;
+  }
+  if (key === 'm' || event.code === 'KeyM') { event.preventDefault(); moveSelectedByKey(); return; }
+  if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); deleteSelected(); return; }
+});
+window.addEventListener('keyup', (event) => { keys.delete(event.code); });
+window.addEventListener('blur', () => keys.clear());
+
+// ── Ввод: мышь / карта ───────────────────────────────────────────────────────
+const canvas = map.getCanvas();
+map.on('mousemove', (event) => {
+  pointerPx = { x: event.point.x, y: event.point.y };
+  updateAimFromPointer();
+  if (pointerDown && pointerDown.nodeId !== null && !pointerDown.dragging) {
+    if (Math.hypot(event.point.x - pointerDown.x, event.point.y - pointerDown.y) > 5) {
+      pointerDown.dragging = true;
+      startGrab(pointerDown.nodeId, 'mouse');
+    }
+  }
+});
+map.on('mousedown', (event) => {
+  if (event.originalEvent.button !== 0) return;
+  if (charModalEl.classList.contains('hidden') === false) return;
+  pointerPx = { x: event.point.x, y: event.point.y };
+  updateAimFromPointer();
+  const node = nearestNodeAtScreen(event.point.x, event.point.y, 12);
+  pointerDown = { x: event.point.x, y: event.point.y, nodeId: node ? node.id : null, dragging: false };
+});
+window.addEventListener('mouseup', (event) => {
+  if (!pointerDown) return;
+  const pd = pointerDown;
+  pointerDown = null;
+  if (pd.dragging) { if (grabbedNodeId !== null) endGrab(); return; }
+  if (event.button !== 0) return;
+  if (!(event.target instanceof Element) || !event.target.closest('#map') && !event.target.closest('.maplibregl-canvas-container')) return;
+  if (grabbedNodeId !== null) { endGrab(); return; }
+  handleMapClick(event.clientX, event.clientY);
+});
+function handleMapClick(clientX: number, clientY: number): void {
+  if (drawGeom) {
+    // Клик по земле в режиме рисования
+    if (!activePresetId) { setStatus('Сначала выберите тип объекта слева', true); return; }
+    addDraftPoint();
+    return;
+  }
+  if (ringState && !(ringMenuEl.contains(document.elementFromPoint(clientX, clientY)))) {
+    // клик вне меню — снимаем выделение
+    closeRing();
+    clearSelection();
+    return;
+  }
+  const p = map.project([aimLon, aimLat]);
+  void p;
+  const node = nearestNodeAtScreen(clientX, clientY, 15);
+  if (node) { selectObject('node', node.id, true, clientX, clientY); return; }
+  const way = wayAtScreen(clientX, clientY);
+  if (way) { selectObject('way', way.id, true, clientX, clientY); return; }
+  closeRing();
+  clearSelection();
+}
+map.on('dblclick', () => {
+  if (drawGeom && drawGeom !== 'point' && draftPoints.length > 0) finishDraft();
+});
+window.addEventListener('mousemove', (event) => {
+  if (event.target instanceof Element && event.target.closest('#map')) return;
+  // при движении мыши вне карты прицел не меняем
+});
+map.on('mouseout', () => { /* прицел остаётся на последнем месте */ });
+// Клик по карте: MapLibre click не используем, чтобы различать drag/click.
+
+// ── Кнопки и панели ──────────────────────────────────────────────────────────
+for (const tab of Array.from(document.querySelectorAll<HTMLButtonElement>('.geom-tab'))) {
+  tab.addEventListener('click', () => {
+    const geom = (tab.dataset.geom as GeomKind) ?? null;
+    if (geom && drawGeom === geom && draftPoints.length === 0) {
+      activePresetId = null;
+      setDrawGeom(null);
+      setStatus('Режим рисования выключен');
+      return;
+    }
+    setDrawGeom(geom);
+  });
+}
+$id('undo-btn').addEventListener('click', () => undo());
+$id('redo-btn').addEventListener('click', () => redo());
+$id('export-btn').addEventListener('click', () => exportOsm());
+$id('character-btn').addEventListener('click', () => openCharacterModal(!hasSavedCharacter));
+$id('char-confirm').addEventListener('click', () => closeCharacterModal(true));
+$id('char-cancel').addEventListener('click', () => closeCharacterModal(false));
+$id('tool-move').addEventListener('click', () => moveSelectedByKey());
+$id('tool-delete').addEventListener('click', () => deleteSelected());
+$id('tool-cancel').addEventListener('click', () => {
+  if (grabbedNodeId !== null) { endGrab(); return; }
+  if (ringState) { closeRing(); return; }
+  if (draftPoints.length > 0) { cancelDraft(); return; }
+  if (selection) { clearSelection(); return; }
+  if (drawGeom || activePresetId) { setDrawGeom(null); activePresetId = null; renderPresets(); }
+});
+for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.speed-btn'))) {
+  btn.addEventListener('click', () => {
+    speedMul = Number(btn.dataset.speed) || 2;
+    updateSpeedButtons();
+    setStatus('Скорость передвижения ×' + speedMul);
+  });
+}
+function updateSpeedButtons(): void {
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.speed-btn'))) {
+    btn.classList.toggle('active', Number(btn.dataset.speed) === speedMul);
+  }
+}
+document.addEventListener('click', (event) => {
+  const target = event.target as Element | null;
+  if (ringState && target && !ringMenuEl.contains(target) && !target.closest('.speed-btn')) {
+    // Клики по карте обрабатываются в mouseup; здесь закрываем меню при клике по панелям
+    if (!target.closest('#map') && !target.closest('.maplibregl-canvas-container')) {
+      closeRing();
+    }
+  }
+});
+
+// Начальные данные/инициализация
+renderPresets();
+syncGeomButtons();
+updateSpeedButtons();
+renderSelectedPanel();
+renderHistory();
+coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
+map.on('load', () => map.once('idle', () => updateAddress(true)));

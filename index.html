@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OSM Street Walker</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23121724'/%3E%3Ccircle cx='32' cy='16' r='7' fill='%23ffd23f'/%3E%3Cpath d='M24 27h16l3 16H21z' fill='%23e0483e'/%3E%3Cpath d='M27 43l-3 13M37 43l3 13' stroke='%2360a5fa' stroke-width='6' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <meta name="theme-color" content="#0f1622" />
+    <meta name="description" content="OSM Street Walker — прогулка по улице за человечком с редактированием объектов OpenStreetMap прямо на ходу." />
+  </head>
+  <body>
+    <div id="map"></div>
+
+    <header id="topbar" aria-live="polite">
+      <div id="address">Загрузка адреса…</div>
+      <div id="coords">—</div>
+    </header>
+
+    <aside id="left-panel">
+      <div class="panel-head">
+        <span class="logo">OSM Street Walker</span>
+        <button id="character-btn" type="button" class="icon-btn" title="Изменить персонажа (цвета, пол)">🧍</button>
+      </div>
+      <div class="geom-tabs" role="tablist" aria-label="Тип геометрии">
+        <button type="button" class="geom-tab" data-geom="point" title="Точка (1)">●</button>
+        <button type="button" class="geom-tab" data-geom="line" title="Линия (2)">╱</button>
+        <button type="button" class="geom-tab" data-geom="area" title="Площадь (3)">▱</button>
+      </div>
+      <div class="section-title">Типы объектов</div>
+      <div id="preset-list"></div>
+      <div id="selected-box" class="selected-box hidden">
+        <div class="section-title">Теги объекта <span id="selected-kind"></span></div>
+        <div id="selected-tags"></div>
+      </div>
+      <div class="left-tools" role="toolbar" aria-label="Действия с выбранным">
+        <button type="button" class="tool-btn" id="tool-move" title="Двигать выбранную точку (M)">↔</button>
+        <button type="button" class="tool-btn" id="tool-delete" title="Удалить выбранное (Delete)">⌫</button>
+        <button type="button" class="tool-btn" id="tool-cancel" title="Отмена / закрыть (Esc)">✕</button>
+      </div>
+    </aside>
+
+    <aside id="right-panel">
+      <div class="panel-head">
+        <span class="logo small">История</span>
+        <div class="head-btns">
+          <button id="undo-btn" type="button" class="icon-btn" title="Отменить (Ctrl+Z)">↶</button>
+          <button id="redo-btn" type="button" class="icon-btn" title="Повторить (Ctrl+Y)">↷</button>
+        </div>
+      </div>
+      <div id="history-list"></div>
+      <button id="export-btn" type="button" title="Скачать изменения в формате .osm (как changes.osm)">⬇ Экспорт .osm</button>
+    </aside>
+
+    <div id="bottom-bar" class="speed-bar" role="toolbar" aria-label="Скорость передвижения">
+      <button type="button" class="speed-btn" data-speed="1" title="Скорость ×1 — шаг">×1</button>
+      <button type="button" class="speed-btn active" data-speed="2" title="Скорость ×2 — бег">×2</button>
+      <button type="button" class="speed-btn" data-speed="4" title="Скорость ×4 — быстро">×4</button>
+    </div>
+
+    <div id="status-msg"></div>
+    <div id="loading" class="loading hidden">Загрузка OSM…</div>
+    <div id="ring-menu" class="ring-menu hidden" role="menu"></div>
+    <div id="ring-info" class="ring-info hidden"></div>
+
+    <div id="char-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="char-title">
+      <div class="modal-card">
+        <h2 id="char-title">Выбери человечка</h2>
+        <p class="hint" id="char-hint">Цвета можно будет поменять в любой момент кнопкой 🧍 слева.</p>
+        <div class="char-layout">
+          <canvas id="char-preview" width="150" height="210" aria-label="Превью человечка"></canvas>
+          <div id="char-form"></div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="char-cancel" class="secondary hidden">Отмена</button>
+          <button type="button" id="char-confirm" class="primary">Поехали!</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
