@@ -396,6 +396,8 @@ function setSourceData(id: string, fc: GeoJSON.FeatureCollection): void {
   if (src) src.setData(fc);
 }
 let refreshPending = false;
+let heavyRefreshAt = 0;
+let heavyRefreshTimer: number | undefined;
 function refreshWorld(): void {
   if (!map.getSource('poly-fill')) { refreshPending = true; return; }
   refreshPending = false;
@@ -403,7 +405,19 @@ function refreshWorld(): void {
   setSourceData('poly-fill', featureCollection(polys));
   setSourceData('lines', featureCollection(lines));
   setSourceData('nodes', featureCollection(nodes));
-  refreshSignals();
+  // Тяжёлые 3D-слои (зебры/светофоры, остановки, зимние объекты, заборы) пересобираем не чаще ~8 раз в секунду:
+  // при перетаскивании узла линии и точки идут каждый кадр, а объёмные слои догоняют за ≤0.15 с.
+  const now = performance.now();
+  if (now - heavyRefreshAt >= 120) {
+    heavyRefreshAt = now;
+    refreshSignals();
+  } else if (heavyRefreshTimer === undefined) {
+    heavyRefreshTimer = window.setTimeout(() => {
+      heavyRefreshTimer = undefined;
+      heavyRefreshAt = performance.now();
+      refreshSignals();
+    }, 140);
+  }
   refreshDraft();
   refreshAim();
 }
@@ -563,7 +577,12 @@ map.on('load', () => {
  * на CAM_AHEAD_M впереди него по направлению камеры). Человечек при этом не поворачивается:
  * он разворачивается только когда идёт. Зум колеса не трогаем — map.jumpTo его сохраняет.
  */
+let lastCamKey = '';
 function updateCamera(): void {
+  // Если камера и игрок не менялись — не дёргаем map.jumpTo каждый кадр (это заметная экономия в покое).
+  const camKey = cam.yaw.toFixed(3) + '|' + cam.pitch.toFixed(3) + '|' + player.lon.toFixed(7) + '|' + player.lat.toFixed(7);
+  if (camKey === lastCamKey) return;
+  lastCamKey = camKey;
   const rad = (cam.yaw * Math.PI) / 180;
   const centerLon = player.lon + (Math.sin(rad) * CAM_AHEAD_M) / metersPerLon(player.lat);
   const centerLat = player.lat + (Math.cos(rad) * CAM_AHEAD_M) / M_PER_LAT;
@@ -595,6 +614,7 @@ function syncUrlToAddressBar(force = false): void {
     window.history.replaceState(null, '', url.toString());
   } catch { /* например, file:// или запрет history API — не критично */ }
 }
+let lastAimKey = '';
 function updateAimFromPointer(): void {
   try {
     const ll = map.unproject([pointerPx.x, pointerPx.y]);
@@ -609,6 +629,10 @@ function updateAimFromPointer(): void {
     aimLon = player.lon + dx;
     aimLat = player.lat + dy;
   } catch { /* ignore */ }
+  // Пересылаем прицел в GeoJSON только когда он реально сдвинулся (раньше setData шёл каждый кадр).
+  const aimKey = aimLon.toFixed(7) + ',' + aimLat.toFixed(7);
+  if (aimKey === lastAimKey) return;
+  lastAimKey = aimKey;
   refreshAim();
   if (grabbedNodeId !== null) moveGrabbedNodeToAim();
   if (drawGeom && drawGeom !== 'point') refreshDraft();

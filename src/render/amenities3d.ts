@@ -181,6 +181,9 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
   /** Верхняя полусфера для волос/кепки — без почти совпадающей с головой сферы (иначе z-fighting). */
   private unitHemi = new THREE.SphereGeometry(1, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2);
   private mats = new Map<string, THREE.Material>();
+  /** Материалы и геометрии объединённых (слитых) мешей — меньше draw calls на слабых видеокартах. */
+  private mergedMats = new Map<string, THREE.Material>();
+  private mergedGeos: THREE.BufferGeometry[] = [];
 
   constructor() {
     this.camera.matrixAutoUpdate = false;
@@ -210,6 +213,10 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
     this.unitHemi.dispose();
     for (const mat of this.mats.values()) mat.dispose();
     this.mats.clear();
+    for (const mat of this.mergedMats.values()) mat.dispose();
+    this.mergedMats.clear();
+    for (const geo of this.mergedGeos) geo.dispose();
+    this.mergedGeos = [];
     this.signature = null;
     this.renderer?.dispose();
   }
@@ -233,6 +240,8 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
     if (sig === this.signature) return;
     this.signature = sig;
     this.root.clear();
+    for (const geo of this.mergedGeos) geo.dispose();
+    this.mergedGeos = [];
     this.models = [];
     this.people = [];
     if (active.length === 0) {
@@ -333,6 +342,87 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
     parent.add(mesh);
   }
 
+  private mergedMaterial(kind: 'lambert' | 'basic', opacity: number): THREE.Material {
+    const key = kind + ':' + opacity.toFixed(2);
+    let mat = this.mergedMats.get(key);
+    if (!mat) {
+      const common = { vertexColors: true, transparent: opacity < 1, opacity, depthWrite: opacity >= 1, side: THREE.DoubleSide, toneMapped: false };
+      mat = kind === 'basic' ? new THREE.MeshBasicMaterial(common) : new THREE.MeshLambertMaterial(common);
+      this.mergedMats.set(key, mat);
+    }
+    return mat;
+  }
+
+  /**
+   * Объединяет все статичные блоки внутри container (кроме поддеревьев из exclude) в несколько мешей —
+   * по одному на сочетание «тип материала + прозрачность»; цвета запекаются в вершинные атрибуты.
+   * Так вместо сотен отдельных box-мешей (draw calls) платформа рисуется несколькими мешами.
+   */
+  private mergeStatic(container: THREE.Object3D, exclude?: Set<THREE.Object3D>): void {
+    container.updateWorldMatrix(true, true);
+    const inv = new THREE.Matrix4().copy(container.matrixWorld).invert();
+    const buckets = new Map<string, { pos: number[]; nrm: number[]; col: number[]; idx: number[]; mat: THREE.Material }>();
+    const colorCache = new Map<THREE.Material, { r: number; g: number; b: number }>();
+    const v = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    const m4 = new THREE.Matrix4();
+    const n3 = new THREE.Matrix3();
+    const visit = (obj: THREE.Object3D): void => {
+      if (exclude && exclude.has(obj)) return;
+      const mesh = obj as THREE.Mesh;
+      if ((mesh as THREE.Mesh).isMesh) {
+        const mat = mesh.material as THREE.MeshLambertMaterial;
+        const isBasic = (mat as unknown as { isMeshBasicMaterial?: boolean }).isMeshBasicMaterial === true;
+        const opacity = mat.transparent ? mat.opacity : 1;
+        let col = colorCache.get(mat);
+        if (!col) {
+          const c = mat.color;
+          const boost = isBasic ? 1 : 1.15; // компенсируем убранный emissive у Lambert-материалов
+          col = { r: Math.min(1, c.r * boost), g: Math.min(1, c.g * boost), b: Math.min(1, c.b * boost) };
+          colorCache.set(mat, col);
+        }
+        const key = (isBasic ? 'b' : 'l') + ':' + opacity.toFixed(2);
+        let bucket = buckets.get(key);
+        if (!bucket) {
+          bucket = { pos: [], nrm: [], col: [], idx: [], mat: this.mergedMaterial(isBasic ? 'basic' : 'lambert', opacity) };
+          buckets.set(key, bucket);
+        }
+        m4.multiplyMatrices(inv, mesh.matrixWorld);
+        n3.getNormalMatrix(m4);
+        const geo = mesh.geometry as THREE.BufferGeometry;
+        const p = geo.getAttribute('position') as THREE.BufferAttribute;
+        const nm = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+        const index = geo.getIndex();
+        const base = bucket.pos.length / 3;
+        for (let i = 0; i < p.count; i++) {
+          v.fromBufferAttribute(p, i).applyMatrix4(m4);
+          bucket.pos.push(v.x, v.y, v.z);
+          if (nm) { n.fromBufferAttribute(nm, i).applyMatrix3(n3).normalize(); bucket.nrm.push(n.x, n.y, n.z); }
+          else bucket.nrm.push(0, 1, 0);
+          bucket.col.push(col.r, col.g, col.b);
+        }
+        if (index) for (let i = 0; i < index.count; i++) bucket.idx.push(base + index.getX(i));
+        else for (let i = 0; i < p.count; i++) bucket.idx.push(base + i);
+        return;
+      }
+      for (const child of obj.children) visit(child);
+    };
+    for (const child of container.children) visit(child);
+    for (const child of [...container.children]) {
+      if (!exclude || !exclude.has(child)) container.remove(child);
+    }
+    for (const b of buckets.values()) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(b.nrm, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(b.col, 3));
+      geo.setIndex(b.idx);
+      geo.computeBoundingSphere();
+      this.mergedGeos.push(geo);
+      container.add(new THREE.Mesh(geo, b.mat));
+    }
+  }
+
   /**
    * Воксельный человечек в стиле нашего героя: голова, туловище, руки и ноги — из блоков,
    * яркие цвета. Возвращает части для лёгкой анимации (покачивание, повороты головы, руки).
@@ -348,7 +438,7 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
     phase = 0,
     speed = 1,
     amp = 1,
-  ): void {
+  ): THREE.Group {
     const skin = this.lambert(0xffd2b0);
     const hair = this.lambert(0x4a3728);
     const shoe = this.lambert(0x1f2937);
@@ -414,6 +504,12 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
     }
 
     this.people.push({ body, head, armL, armR, baseX: x, baseZ: z, baseYaw: yaw, phase, speed, amp });
+    // Сливаем блоки каждой анимируемой части в один меш: 4 меша на человечка вместо ~20.
+    this.mergeStatic(head);
+    this.mergeStatic(armL);
+    this.mergeStatic(armR);
+    this.mergeStatic(body, new Set<THREE.Object3D>([armL, armR, head]));
+    return body;
   }
 
   private buildPlatform(platform: AmenityPlatform, segments: Array<{ a: LonLat; b: LonLat }>): void {
@@ -603,6 +699,7 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
     // Ровно один человечек из группы — девочка (с хвостиками и юбкой-диском);
     // у одиночного человечка пол случаен по seed.
     const girlIndex = peopleCount === 1 ? (((seed >>> 20) & 1) ? 0 : -1) : (seed >>> 20) % peopleCount;
+    const personRoots = new Set<THREE.Object3D>();
     for (let i = 0; i < peopleCount; i++) {
       const jitter = (((seed >>> (8 + i * 3)) % 21) - 10) / 100;
       const [sx, sz] = slots[i];
@@ -613,7 +710,8 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
       const phase = ((seed >>> (i * 5 + 2)) % 628) / 100;
       const pSpeed = 0.8 + ((seed >>> (i * 3 + 7)) % 35) / 100;
       const pAmp = 0.8 + ((seed >>> (i * 2 + 5)) % 40) / 100;
-      this.addStickPerson(local, sx + jitter, baseZ + sz + Math.abs(jitter) * 0.6, yaw, scale, palette, i === girlIndex, phase, pSpeed, pAmp);
+      const personRoot = this.addStickPerson(local, sx + jitter, baseZ + sz + Math.abs(jitter) * 0.6, yaw, scale, palette, i === girlIndex, phase, pSpeed, pAmp);
+      personRoots.add(personRoot);
     }
 
     // Тактильная плитка — жёлтая полоса с выступами перед платформой (в сторону дороги/парного stop_position).
@@ -644,6 +742,10 @@ export class StopAmenities3DLayer implements CustomLayerInterface {
         }
       }
     }
+
+    // Обустройство платформы (навес, скамейка, урна, табло, фонарь, плитка) — в несколько слитых мешей по материалам;
+    // человечки остаются отдельными анимируемыми группами.
+    this.mergeStatic(local, personRoots);
 
     this.root.add(outer);
     this.models.push({ outer, merc });

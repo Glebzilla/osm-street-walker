@@ -794,7 +794,7 @@ function collectFixtures(data: OsmData): { fixtures: Fixture[]; zebras: ZebraCor
   const giveWays: OsmNode[] = [];
   const calmingNodes: OsmNode[] = [];
   for (const node of data.nodes.values()) {
-    const tags = node.tags;
+    const tags = node.tags ?? {};
     const highway = tags.highway;
     const calmTag = (tags.traffic_calming ?? '').trim().toLowerCase();
     if ((calmTag === 'bump' || calmTag === 'hump' || calmTag === 'table') && calmingNodes.length < MAX_CALMINGS) {
