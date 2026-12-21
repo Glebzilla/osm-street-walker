@@ -9,6 +9,11 @@ import { Signals3DLayer } from './render/signals3d';
 import { TrafficLights3DLayer } from './render/lights3d';
 import { StopAmenities3DLayer, type AmenityPlatform } from './render/amenities3d';
 import { Xmas3DLayer } from './render/xmas3d';
+import { Barriers3DLayer } from './render/barriers3d';
+import {
+  collectBarriers, resolveBarrierMove, nearestBarrierForVault, distanceToBarriers, toPlanar, fromPlanar,
+  type BarrierData,
+} from './render/barriers';
 import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
 import {
   PRESETS, PRESET_BY_ID, presetsForGeom, findMatchingPreset, tagValuesFor, iconForTagKey,
@@ -27,6 +32,7 @@ const initialLat = rawLat !== null && rawLat.trim() !== '' ? Number(rawLat) : Na
 const startLon = Number.isFinite(initialLon) && Math.abs(initialLon) <= 180 ? initialLon : DEFAULT_CENTER[0];
 const startLat = Number.isFinite(initialLat) && Math.abs(initialLat) <= 85 ? initialLat : DEFAULT_CENTER[1];
 const AIM_MAX_M = 18;
+const PLAYER_RADIUS_M = 0.32; // радиус героя для столкновений с заборами/стенами, м
 // Базовая скорость ×1 ≈ 8.3 км/ч; ×12 — ровно 100 км/ч (27.78 м/с).
 const MAX_SPEED_KMH = 100;
 const BASE_SPEED = MAX_SPEED_KMH / 3.6 / 12; // м/с при ×1 (≈ 2.315)
@@ -105,6 +111,8 @@ const player = { lon: startLon, lat: startLat, heading: startHeading, vx: 0, vz:
 const cam = { yaw: startYaw, pitch: startPitch };
 /** Вертикальная физика и серия прыжков («распрыг»). */
 const motion = { z: 0, vy: 0, grounded: true, landAt: -1e9, lastJumpAt: -1e9, chain: 0 };
+/** Перелезание через забор/стену по пробелу: бросок из (sx, sz) в (ex, ez) по дуге за dur мс. */
+let vaultState: { sx: number; sz: number; ex: number; ez: number; start: number; dur: number; peak: number } | null = null;
 const keys = new Set<string>();
 let spaceHeld = false;
 let speedMul = 2;
@@ -209,6 +217,9 @@ const trafficLights3d = new TrafficLights3DLayer();
 // и зимние 3D-объекты (ёлки, ярмарки, катки, подсветка, лыжные трассы и т.п.) — готовые модели.
 const stops3d = new StopAmenities3DLayer();
 const xmas3d = new Xmas3DLayer();
+// Заборы и стены: 3D-модели по материалу + столкновения (не пройти сквозь; проёмы ворот/калиток свободны).
+const barriers3d = new Barriers3DLayer();
+let barrierData: BarrierData | null = null;
 
 // ── Геометрия / классификация ────────────────────────────────────────────────
 function isWayDeleted(id: number): boolean { return deletedWays.has(id); }
@@ -411,6 +422,8 @@ function refreshSignals(): void {
   trafficLights3d.setLights(signalsLayer.getLights());
   xmas3d.setData(liveData);
   stops3d.setData(liveData, collectPlatforms(liveData));
+  barrierData = collectBarriers(liveData);
+  barriers3d.setBarriers(barrierData);
 }
 /**
  * Платформы остановок из данных OSM (как в проекте с маршрутами): ноды и площади
@@ -528,6 +541,7 @@ map.on('load', () => {
     paint: { 'circle-radius': 3.5, 'circle-color': '#4db5ff', 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 1.5 } } as never);
   signalsLayer.attach(map);
   signalsLayer.setCalmingVisible(true);
+  map.addLayer(barriers3d as never);
   map.addLayer(xmas3d as never);
   map.addLayer(stops3d as never);
   map.addLayer(trafficLights3d as never);
@@ -1767,6 +1781,37 @@ function tryJump(now: number): boolean {
   return true;
 }
 
+/**
+ * Перелезть через ближайшую преграду (пробел у забора/стены): если в пределах ~0.95 м есть кусок
+ * забора/стены — прыгаем через него по дуге на другую сторону (вдоль взгляда героя).
+ */
+function tryVault(now: number): boolean {
+  if (vaultState || !motion.grounded) return false;
+  const [px, pz] = toPlanar(player.lon, player.lat);
+  const near = nearestBarrierForVault(barrierData, px, pz, 0.95);
+  if (!near) return false;
+  const seg = near.piece;
+  const sl = Math.hypot(seg.bx - seg.ax, seg.bz - seg.az) || 1;
+  let nx = -(seg.bz - seg.az) / sl, nz = (seg.bx - seg.ax) / sl; // нормаль к преграде
+  const hr = (player.heading * Math.PI) / 180;
+  const fx = Math.sin(hr), fz = Math.cos(hr);
+  if (nx * fx + nz * fz < 0) { nx = -nx; nz = -nz; } // через преграду в ту сторону, куда смотрит герой
+  const cx = seg.ax + (seg.bx - seg.ax) * near.t, cz = seg.az + (seg.bz - seg.az) * near.t;
+  // Ищем безопасное место приземления за преградой (не внутри другой стены).
+  let ex = cx + nx * 0.9, ez = cz + nz * 0.9;
+  for (const step of [0.9, 1.05, 1.2, 1.35]) {
+    const tx = cx + nx * step, tz = cz + nz * step;
+    if (distanceToBarriers(barrierData, tx, tz, 0.6) >= 0.3) { ex = tx; ez = tz; break; }
+  }
+  vaultState = { sx: px, sz: pz, ex, ez, start: now, dur: 470, peak: 1.15 };
+  motion.grounded = false;
+  motion.vy = 0;
+  motion.chain = 0;
+  player.vx = 0; player.vz = 0;
+  setStatus('Перелезаем через преграду…');
+  return true;
+}
+
 function frame(now: number): void {
   const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
   lastFrame = now;
@@ -1791,6 +1836,23 @@ function frame(now: number): void {
       tryJump(now);
     }
 
+    if (vaultState) {
+      // Перелезаем через преграду: плавный бросок на другую сторону по дуге (столкновения не мешают).
+      const vt = Math.min(1, Math.max(0, (now - vaultState.start) / vaultState.dur));
+      const wx = vaultState.sx + (vaultState.ex - vaultState.sx) * vt;
+      const wz = vaultState.sz + (vaultState.ez - vaultState.sz) * vt;
+      const [vlon, vlat] = fromPlanar(wx, wz);
+      player.lon = vlon; player.lat = vlat;
+      motion.z = Math.sin(Math.PI * vt) * vaultState.peak;
+      const targetHeading = (Math.atan2(vaultState.ex - vaultState.sx, vaultState.ez - vaultState.sz) * 180) / Math.PI;
+      const vd = ((targetHeading - player.heading + 540) % 360) - 180;
+      player.heading = (player.heading + Math.sign(vd) * Math.min(Math.abs(vd), 720 * dt) + 360) % 360;
+      if (vt >= 1) {
+        vaultState = null;
+        motion.z = 0; motion.vy = 0; motion.grounded = true; motion.landAt = now; motion.chain = 0;
+        player.vx = 0; player.vz = 0;
+      }
+    } else {
     if (motion.grounded) {
       // Серия распрыга сгорает, если не прыгнуть вовремя после приземления.
       if (motion.chain > 0 && now - motion.landAt > BHOP_WINDOW * 1000) motion.chain = 0;
@@ -1829,8 +1891,17 @@ function frame(now: number): void {
     }
 
     if (speed > 0.001) {
-      player.lon += (player.vx * dt) / metersPerLon(player.lat);
-      player.lat += (player.vz * dt) / M_PER_LAT;
+      // Движение с учётом заборов/стен: сквозь них нельзя, вдоль — можно скользить; ворота/калитки — проёмы.
+      const [px, pz] = toPlanar(player.lon, player.lat);
+      const qx = px + player.vx * dt, qz = pz + player.vz * dt;
+      const res = resolveBarrierMove(barrierData, px, pz, qx, qz, PLAYER_RADIUS_M);
+      if (res.blocked) {
+        const adx = res.x - px, adz = res.z - pz;
+        if (Math.abs(adx) < Math.abs(player.vx * dt) * 0.5) player.vx *= 0.25;
+        if (Math.abs(adz) < Math.abs(player.vz * dt) * 0.5) player.vz *= 0.25;
+      }
+      const [nlon, nlat] = fromPlanar(res.x, res.z);
+      player.lon = nlon; player.lat = nlat;
       moving = motion.grounded && speed > 0.5;
       if (speed > 0.3) walkPhase += dt * (motion.grounded ? Math.min(26, 7.5 + speedMul * 2.2) : 3.0);
     }
@@ -1858,6 +1929,7 @@ function frame(now: number): void {
         void updateAddress();
       }
     }
+    } // конец ветки «не перелезаем»
   } else {
     spaceHeld = false;
     walkPhase += dt * 1.5;
@@ -1917,6 +1989,8 @@ window.addEventListener('keydown', (event) => {
         if (d <= 5) { startGrab(selNode.id, 'space'); return; }
       }
     }
+    // У забора/стены Пробел — перелезть через преграду (если стоим вплотную).
+    if (tryVault(performance.now())) return;
     // Иначе Пробел — прыжок; удержание даёт серию прыжков подряд (распрыг).
     spaceHeld = true;
     tryJump(performance.now());
@@ -2082,7 +2156,7 @@ document.addEventListener('click', (event) => {
 });
 
 if (import.meta.env.DEV) {
-  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, stops3d, xmas3d, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
+  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, stops3d, xmas3d, barriers3d, getBarriers: () => barrierData, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
 }
 
 // Начальные данные/инициализация

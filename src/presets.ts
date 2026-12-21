@@ -59,6 +59,10 @@ export const PRESETS: Preset[] = [
     tags: { amenity: 'bicycle_parking' } },
   { id: 'picnic_table', label: 'Столик для пикника', icon: '🧺', geom: 'point', group: 'Город', color: '#fb923c',
     tags: { leisure: 'picnic_table' } },
+  { id: 'gate', label: 'Ворота (проём в заборе)', icon: '🚪', geom: 'point', group: 'Город', color: '#d97706',
+    tags: { barrier: 'gate' } },
+  { id: 'wicket', label: 'Калитка (проём в заборе)', icon: '🚪', geom: 'point', group: 'Город', color: '#f59e0b',
+    tags: { barrier: 'wicket' } },
 
   // ── Линии ──────────────────────────────────────────────────────────────
   { id: 'road_residential', label: 'Улица', icon: '🛣️', geom: 'line', group: 'Дороги', color: '#e2e8f0',
@@ -89,10 +93,20 @@ export const PRESETS: Preset[] = [
     tags: { natural: 'tree_row' } },
   { id: 'hedge', label: 'Живая изгородь', icon: '🌿', geom: 'line', group: 'Зелень', color: '#15803d',
     tags: { barrier: 'hedge' } },
-  { id: 'fence', label: 'Забор', icon: '🚧', geom: 'line', group: 'Город', color: '#94a3b8',
+  { id: 'fence', label: 'Забор', icon: '🚧', geom: 'line', group: 'Ограды', color: '#94a3b8',
     tags: { barrier: 'fence' } },
-  { id: 'wall', label: 'Стена', icon: '🧱', geom: 'line', group: 'Город', color: '#a8a29e',
+  { id: 'fence_metal', label: 'Забор металлический', icon: '🚧', geom: 'line', group: 'Ограды', color: '#8b99ad',
+    tags: { barrier: 'fence', material: 'metal' } },
+  { id: 'fence_wood', label: 'Забор деревянный', icon: '🪵', geom: 'line', group: 'Ограды', color: '#b07a45',
+    tags: { barrier: 'fence', material: 'wood' } },
+  { id: 'fence_concrete', label: 'Забор из бетонных плит', icon: '🧱', geom: 'line', group: 'Ограды', color: '#9aa3ab',
+    tags: { barrier: 'fence', material: 'concrete' } },
+  { id: 'wall', label: 'Стена', icon: '🧱', geom: 'line', group: 'Ограды', color: '#a8a29e',
     tags: { barrier: 'wall' } },
+  { id: 'wall_brick', label: 'Стена кирпичная', icon: '🧱', geom: 'line', group: 'Ограды', color: '#b3573d',
+    tags: { barrier: 'wall', material: 'brick' } },
+  { id: 'wall_concrete', label: 'Стена бетонная', icon: '🧱', geom: 'line', group: 'Ограды', color: '#9aa3ab',
+    tags: { barrier: 'wall', material: 'concrete' } },
   { id: 'rail', label: 'Ж/Д путь', icon: '🚆', geom: 'line', group: 'Дороги', color: '#9ca3af',
     tags: { railway: 'rail' } },
 
@@ -200,6 +214,10 @@ const COMMON_VALUES: Record<string, string[]> = {
   foot: ['yes', 'no', 'designated', 'permissive'],
   bicycle: ['yes', 'no', 'designated', 'permissive'],
   'building:levels': ['1', '2', '3', '4', '5', '9', '12', '16', '25'],
+  material: ['metal', 'wood', 'brick', 'concrete', 'concrete_panels', 'stone', 'glass', 'chain_link'],
+  fence_type: ['metal', 'wood', 'brick', 'concrete', 'chain_link', 'wire', 'hedge', 'picket'],
+  wall: ['brick', 'concrete', 'stone', 'dry_stone'],
+  height: ['1', '1.2', '1.5', '1.8', '2', '2.2', '2.5', '3'],
   name: [],
   ref: [],
   operator: [],
@@ -230,6 +248,10 @@ const VALUE_NAMES: Record<string, Record<string, string>> = {
   direction: { forward: 'вперёд', backward: 'назад', both: 'в обе стороны' },
   incline: { up: 'вверх', down: 'вниз', steep: 'крутой' },
   sidewalk: { both: 'с двух сторон', left: 'слева', right: 'справа', no: 'нет', yes: 'есть', separate: 'отдельный' },
+  material: { metal: 'металл', wood: 'дерево', brick: 'кирпич', concrete: 'бетон', concrete_panels: 'бетонные плиты', stone: 'камень', glass: 'стекло', chain_link: 'сетка-рабица' },
+  fence_type: { metal: 'металл', wood: 'дерево', brick: 'кирпич', concrete: 'бетон', chain_link: 'сетка-рабица', wire: 'проволока', hedge: 'живая изгородь', picket: 'штакетник' },
+  wall: { brick: 'кирпич', concrete: 'бетон', stone: 'камень', dry_stone: 'сухая кладка' },
+  height: { '1': '1 м', '1.2': '1.2 м', '1.5': '1.5 м', '1.8': '1.8 м', '2': '2 м', '2.2': '2.2 м', '2.5': '2.5 м', '3': '3 м' },
 };
 
 /** Человекочитаемые названия ключей тегов (для «Добавить тег» и превью). */
@@ -245,6 +267,7 @@ const KEY_LABELS: Record<string, string> = {
   highway: 'Дорога / тип', natural: 'Природа', landuse: 'Землепользование', building: 'Здание', leisure: 'Досуг',
   barrier: 'Преграда', amenity: 'Благоустройство', public_transport: 'Общественный транспорт',
   waterway: 'Водный объект', railway: 'Железная дорога', direction: 'Направление', description: 'Описание',
+  material: 'Материал', fence_type: 'Тип забора', wall: 'Тип стены', height: 'Высота',
 };
 
 export function labelForKey(key: string): string {
@@ -254,7 +277,7 @@ export function labelForKey(key: string): string {
 /** Какие теги можно добавить к объекту данной геометрии (популярные, которых ещё нет на объекте). */
 const ADDABLE_TAGS: Record<GeomKind, string[]> = {
   point: ['tactile_paving', 'shelter', 'bench', 'bin', 'lit', 'departures_board', 'wheelchair', 'kerb', 'name', 'ref', 'operator', 'surface', 'description'],
-  line: ['surface', 'smoothness', 'tracktype', 'lit', 'name', 'sidewalk', 'lanes', 'oneway', 'maxspeed', 'foot', 'bicycle', 'incline', 'wheelchair', 'description'],
+  line: ['surface', 'material', 'height', 'fence_type', 'wall', 'smoothness', 'tracktype', 'lit', 'name', 'sidewalk', 'lanes', 'oneway', 'maxspeed', 'foot', 'bicycle', 'incline', 'wheelchair', 'description'],
   area: ['name', 'building:levels', 'addr:housenumber', 'addr:street', 'surface', 'lit', 'wheelchair', 'description'],
 };
 
@@ -335,6 +358,10 @@ const TAG_ICONS: Record<string, string> = {
   operator: '🏢',
   network: '🕸️',
   description: '📝',
+  material: '🧱',
+  fence_type: '🚧',
+  wall: '🧱',
+  height: '📏',
 };
 
 export function iconForTagKey(key: string): string {
@@ -344,6 +371,8 @@ export function iconForTagKey(key: string): string {
 }
 
 export function iconForTagValue(key: string, value: string): string {
+  if (key === 'material') return value === 'metal' ? '🔩' : value === 'wood' ? '🪵' : value === 'brick' ? '🧱' : value.includes('concrete') ? '🧱' : value === 'glass' ? '🪟' : value === 'chain_link' ? '🕸️' : '🪨';
+  if (key === 'height') return '📏';
   if (key === 'tactile_paving') return value === 'yes' ? '🦯' : value === 'contrasted' ? '🟡' : value === 'partial' ? '◐' : value === 'incorrect' ? '❌' : value === 'primitive' ? '▫️' : '🚫';
   if (key === 'shelter') return value === 'yes' ? '🛖' : '🚫';
   if (key === 'bench') return value === 'yes' ? '🪑' : '🚫';
