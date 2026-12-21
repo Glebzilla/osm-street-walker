@@ -7,6 +7,8 @@ import { CharacterLayer, DEFAULT_CHARACTER, type CharacterConfig } from './chara
 import { fetchBBox } from './osm/api';
 import { Signals3DLayer } from './render/signals3d';
 import { TrafficLights3DLayer } from './render/lights3d';
+import { StopAmenities3DLayer, type AmenityPlatform } from './render/amenities3d';
+import { Xmas3DLayer } from './render/xmas3d';
 import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
 import {
   PRESETS, PRESET_BY_ID, presetsForGeom, findMatchingPreset, tagValuesFor, iconForTagKey,
@@ -32,12 +34,12 @@ const BASE_SPEED = MAX_SPEED_KMH / 3.6 / 12; // м/с при ×1 (≈ 2.315)
 const CAM_PITCH_DEFAULT = 62;
 const CAM_PITCH_MIN = 28;
 const CAM_PITCH_MAX = 82;
-const CAM_AHEAD_M = 4.4;
+const CAM_AHEAD_M = 3.6;
 const ORBIT_DEG_PER_PX = 0.28; // поворот камеры на пиксель перетаскивания по горизонтали
 const PITCH_DEG_PER_PX = 0.2; // наклон камеры на пиксель по вертикали
 // Прыжки и «распрыг» (bunny hop в духе Quake/CS): серия прыжков без паузы на земле разгоняет и поднимает выше.
 const GRAVITY = 20; // м/с²
-const JUMP_BASE_HEIGHT = 1.4; // высота обычного прыжка, м
+const JUMP_BASE_HEIGHT = 0.95; // высота обычного прыжка, м (герой ~1.9 м)
 const JUMP_BASE_V = Math.sqrt(2 * GRAVITY * JUMP_BASE_HEIGHT); // начальная скорость прыжка, м/с
 const BHOP_WINDOW = 0.26; // с после приземления: успеть прыгнуть снова, чтобы серия продолжилась
 const BHOP_SPEED_GAIN = 0.07; // +7% горизонтальной скорости за каждый прыжок серии
@@ -169,7 +171,7 @@ const map = new maplibregl.Map({
     layers: [{ id: 'esri', type: 'raster', source: 'esri' }],
   } as never,
   center: [player.lon, player.lat],
-  zoom: 19.5,
+  zoom: 19.9,
   pitch: 62,
   bearing: player.heading,
   attributionControl: false,
@@ -189,6 +191,10 @@ map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-ri
 const characterLayer = new CharacterLayer(characterConfig);
 const signalsLayer = new Signals3DLayer();
 const trafficLights3d = new TrafficLights3DLayer();
+// Остановки из проекта с маршрутами (навес, скамейка, мусорка, табло, фонарь, тактильная плитка, человечки)
+// и зимние 3D-объекты (ёлки, ярмарки, катки, подсветка, лыжные трассы и т.п.) — готовые модели.
+const stops3d = new StopAmenities3DLayer();
+const xmas3d = new Xmas3DLayer();
 
 // ── Геометрия / классификация ────────────────────────────────────────────────
 function isWayDeleted(id: number): boolean { return deletedWays.has(id); }
@@ -386,8 +392,44 @@ function refreshSignals(): void {
   for (const [id, way] of data.ways) {
     if (!isWayDeleted(id)) liveWays.set(id, way);
   }
-  signalsLayer.setData({ nodes: liveNodes, ways: liveWays, relations: data.relations });
+  const liveData: OsmData = { nodes: liveNodes, ways: liveWays, relations: data.relations };
+  signalsLayer.setData(liveData);
   trafficLights3d.setLights(signalsLayer.getLights());
+  xmas3d.setData(liveData);
+  stops3d.setData(liveData, collectPlatforms(liveData));
+}
+/**
+ * Платформы остановок из данных OSM (как в проекте с маршрутами): ноды и площади
+ * с public_transport=platform / railway=platform, а также одиночные bus_stop / tram_stop.
+ * Для площадей берём центр координат. Слишком длинные списки ограничиваем.
+ */
+function collectPlatforms(live: OsmData): AmenityPlatform[] {
+  const out: AmenityPlatform[] = [];
+  const MAX_PLATFORMS = 90;
+  const isPlatform = (tags: Record<string, string>): boolean =>
+    tags.public_transport === 'platform' || tags.railway === 'platform'
+    || tags.highway === 'bus_stop' || tags.railway === 'tram_stop';
+  const nodesSorted = [...live.nodes.values()].sort((a, b) => a.id - b.id);
+  for (const node of nodesSorted) {
+    if (out.length >= MAX_PLATFORMS) break;
+    if (!node.tags || !isPlatform(node.tags)) continue;
+    out.push({ key: 'node:' + node.id, lon: node.lon, lat: node.lat, tags: node.tags });
+  }
+  const waysSorted = [...live.ways.values()].sort((a, b) => a.id - b.id);
+  for (const way of waysSorted) {
+    if (out.length >= MAX_PLATFORMS) break;
+    const tags = way.tags ?? {};
+    if (!(tags.public_transport === 'platform' || tags.railway === 'platform')) continue;
+    let lon = 0, lat = 0, n = 0;
+    for (const id of way.nodes) {
+      const node = live.nodes.get(id);
+      if (!node) continue;
+      lon += node.lon; lat += node.lat; n++;
+    }
+    if (n === 0) continue;
+    out.push({ key: 'way:' + way.id, lon: lon / n, lat: lat / n, tags });
+  }
+  return out;
 }
 function scheduleRefresh(): void {
   if (refreshPending) return;
@@ -472,6 +514,8 @@ map.on('load', () => {
     paint: { 'circle-radius': 3.5, 'circle-color': '#4db5ff', 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 1.5 } } as never);
   signalsLayer.attach(map);
   signalsLayer.setCalmingVisible(true);
+  map.addLayer(xmas3d as never);
+  map.addLayer(stops3d as never);
   map.addLayer(trafficLights3d as never);
   map.addLayer(characterLayer as never);
   refreshWorld();
@@ -1438,14 +1482,19 @@ function drawCharPreview(cfg: CharacterConfig): void {
   ctx.fillStyle = '#0b1320'; ctx.beginPath(); ctx.arc(cx, 44, 20, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = cfg.skin; ctx.beginPath(); ctx.arc(cx, 44, 17, 0, Math.PI * 2); ctx.fill();
   if (cfg.gender === 'girl') {
+    // Девочка — без кепки: волосы, чёлка и бантики цветом из настроек «кепки».
     ctx.fillStyle = cfg.hair; ctx.beginPath(); ctx.arc(cx, 39, 18, Math.PI, Math.PI * 2); ctx.fill();
     ctx.beginPath(); ctx.ellipse(cx - 18, 48, 7, 13, 0, 0, Math.PI * 2); ctx.fill();
     ctx.beginPath(); ctx.ellipse(cx + 18, 48, 7, 13, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(cx, 33, 15, 6, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = cfg.cap;
+    for (const sx of [-1, 1]) { ctx.beginPath(); ctx.arc(cx + sx * 19, 62, 5, 0, Math.PI * 2); ctx.fill(); }
+  } else {
+    // Кепка.
+    ctx.fillStyle = '#0b1320'; ctx.beginPath(); ctx.ellipse(cx, 29, 20, 10, 0, Math.PI, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = cfg.cap; ctx.beginPath(); ctx.ellipse(cx, 30, 16, 8, 0, Math.PI, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = cfg.cap; ctx.fillRect(cx + 2, 28, 22, 6);
   }
-  // кепка
-  ctx.fillStyle = '#0b1320'; ctx.beginPath(); ctx.ellipse(cx, 29, 20, 10, 0, Math.PI, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = cfg.cap; ctx.beginPath(); ctx.ellipse(cx, 30, 16, 8, 0, Math.PI, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = cfg.cap; ctx.fillRect(cx + 2, 28, 22, 6);
   // туловище
   line(cx, 82, cx, 125, cfg.torso, 20);
   // руки
@@ -1502,7 +1551,7 @@ function renderCharForm(): void {
   swatchRow('arms', 'Цвет рук');
   swatchRow('legs', 'Цвет ног');
   swatchRow('torso', 'Цвет туловища');
-  swatchRow('cap', 'Цвет кепочки');
+  swatchRow('cap', editingChar.gender === 'girl' ? 'Цвет бантиков' : 'Цвет кепочки');
   if (editingChar.gender === 'girl') {
     swatchRow('hair', 'Цвет волос');
     swatchRow('skirt', 'Цвет юбки');
@@ -1785,8 +1834,9 @@ window.addEventListener('mousemove', (event) => {
     }
   }
   if (pointerDown.orbit && !pointerDown.dragging && (pointerDown.moved || pointerDown.button === 2)) {
-    // Свободная камера: тянем мышь вправо — мир едет вправо (камера смотрит левее) и наоборот.
-    cam.yaw = (cam.yaw - dx * ORBIT_DEG_PER_PX + 3600) % 360;
+    // Свободная камера как обзор мышью в играх (инвертировано относительно «хватания» карты):
+    // ведём мышь вправо — камера смотрит правее, вниз — наклоняется ниже.
+    cam.yaw = (cam.yaw + dx * ORBIT_DEG_PER_PX + 3600) % 360;
     cam.pitch = Math.max(CAM_PITCH_MIN, Math.min(CAM_PITCH_MAX, cam.pitch + dy * PITCH_DEG_PER_PX));
     updateCamera();
     updateAimFromPointer();
@@ -1883,7 +1933,7 @@ document.addEventListener('click', (event) => {
 });
 
 if (import.meta.env.DEV) {
-  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
+  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, stops3d, xmas3d, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
 }
 
 // Начальные данные/инициализация

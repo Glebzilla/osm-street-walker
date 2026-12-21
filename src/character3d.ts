@@ -23,7 +23,8 @@ export const DEFAULT_CHARACTER: CharacterConfig = {
   skirt: '#7c3aed',
 };
 
-const CHARACTER_HEIGHT_SCALE = 2.35;
+/** Натуральный рост: модель ~1.88 м, как у обычного человека (раньше была увеличена ×2.35). */
+const CHARACTER_HEIGHT_SCALE = 1.0;
 
 /** 3D-человечек из палочек: бегает по улице, машет руками и ногами. */
 export class CharacterLayer implements CustomLayerInterface {
@@ -83,7 +84,9 @@ export class CharacterLayer implements CustomLayerInterface {
   }
 
   private mat(color: string): THREE.MeshLambertMaterial {
-    const material = new THREE.MeshLambertMaterial({ color });
+    // Проекция кастомного слоя MapLibre отражает мировые оси, поэтому обычные (FrontSide) грани
+    // отсекались бы как изнанка — рисуем обе стороны, как в xmas3d/amenities3d.
+    const material = new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide });
     this.mats.push(material);
     return material;
   }
@@ -158,18 +161,22 @@ export class CharacterLayer implements CustomLayerInterface {
     this.sphere(this.body, 0.022, -0.055, 1.76, 0.128, dark);
     this.sphere(this.body, 0.022, 0.055, 1.76, 0.128, dark);
 
-    // Волосы у девочки (сзади и хвостики).
     if (config.gender === 'girl') {
-      this.sphere(this.body, 0.155, 0, 1.68, -0.055, hair, 1.08, 1.12, 0.85);
+      // У девочки кепки нет: объёмные волосы сверху и сзади, чёлка и два хвостика с бантиками
+      // (цвет из настроек «кепки» используется для бантиков).
+      this.sphere(this.body, 0.165, 0, 1.8, -0.025, hair, 1.04, 0.8, 1.06);
+      this.sphere(this.body, 0.155, 0, 1.68, -0.06, hair, 1.08, 1.12, 0.85);
+      this.box(this.body, 0.3, 0.07, 0.06, 0, 1.835, 0.125, hair);
       for (const side of [-1, 1]) {
         this.sphere(this.body, 0.07, side * 0.17, 1.65, -0.04, hair);
-        this.box(this.body, 0.08, 0.28, 0.08, side * 0.19, 1.45, -0.04, hair);
+        this.box(this.body, 0.08, 0.32, 0.08, side * 0.19, 1.42, -0.04, hair);
+        this.sphere(this.body, 0.05, side * 0.2, 1.57, -0.04, cap);
       }
+    } else {
+      // Кепка: козырёк вперёд (+Z) и купол.
+      this.box(this.body, 0.34, 0.045, 0.26, 0, 1.86, 0.12, cap);
+      this.sphere(this.body, 0.158, 0, 1.82, 0, cap, 1, 0.62, 1);
     }
-
-    // Кепка: козырёк вперёд (+Z) и купол.
-    this.box(this.body, 0.34, 0.045, 0.26, 0, 1.86, 0.12, cap);
-    this.sphere(this.body, 0.158, 0, 1.82, 0, cap, 1, 0.62, 1);
   }
 
   setConfig(config: CharacterConfig): void {
@@ -185,9 +192,9 @@ export class CharacterLayer implements CustomLayerInterface {
     this.jumpHeight = Math.max(0, jumpHeight);
     // Плавный переход к «воздушной» позе и обратно.
     this.airborne += ((grounded ? 0 : 1) - this.airborne) * 0.28;
-    // Модель построена лицом в +Z; после rotateX(PI/2) +Z уходит на юг, поэтому доворачиваем на PI,
-    // чтобы человечек смотрел по ходу движения, а камера видела его со спины.
-    this.local.rotation.y = Math.PI - headingRad;
+    // Лицо модели (+Z) смотрит в сторону движения: heading 0 — север, 90 — восток.
+    // Камера вращается независимо, поэтому при движении на камеру видно лицо, а при движении от неё — спину.
+    this.local.rotation.y = headingRad;
     const air = this.airborne;
     const ground = 1 - air;
     const swing = Math.sin(walkPhase) * 0.72 * this.moving * ground;
@@ -230,9 +237,9 @@ export class CharacterLayer implements CustomLayerInterface {
     const unit = this.merc.meterInMercatorCoordinateUnits();
     this.model.scale.setScalar(unit * CHARACTER_HEIGHT_SCALE);
     // Прыжок: поднимаем человечка над землёй, тень остаётся на земле и чуть бледнеет.
-    this.outer.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, (0.6 + this.jumpHeight) * unit);
-    const shadowRadius = 0.75 * unit;
-    this.shadow.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, 0.22 * unit);
+    this.outer.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, (0.06 + this.jumpHeight) * unit);
+    const shadowRadius = 0.4 * unit;
+    this.shadow.position.set(this.merc.x - this.origin.x, this.merc.y - this.origin.y, 0.025 * unit);
     this.shadow.scale.set(shadowRadius, shadowRadius, 1);
     this.shadowMat.opacity = 0.5 * Math.max(0.3, 1 - this.jumpHeight / 5);
     const projection = new THREE.Matrix4().fromArray(options.defaultProjectionData.mainMatrix);

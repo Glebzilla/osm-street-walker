@@ -42,13 +42,14 @@ export class TrafficLights3DLayer implements CustomLayerInterface {
   private disposed = false;
 
   // Общие геометрии и материалы (одни на все светофоры).
-  private poleMat = new THREE.MeshLambertMaterial({ color: COLORS.pole });
-  private poleDarkMat = new THREE.MeshLambertMaterial({ color: COLORS.poleDark });
-  private housingMat = new THREE.MeshLambertMaterial({ color: COLORS.housing });
-  private plateMat = new THREE.MeshLambertMaterial({ color: COLORS.backplate });
-  private redMat = new THREE.MeshBasicMaterial({ color: COLORS.red });
-  private amberMat = new THREE.MeshBasicMaterial({ color: COLORS.amber });
-  private greenMat = new THREE.MeshBasicMaterial({ color: COLORS.green });
+  // DoubleSide: проекция кастомного слоя MapLibre отражает оси — иначе модели выглядят вывернутыми.
+  private poleMat = new THREE.MeshLambertMaterial({ color: COLORS.pole, side: THREE.DoubleSide });
+  private poleDarkMat = new THREE.MeshLambertMaterial({ color: COLORS.poleDark, side: THREE.DoubleSide });
+  private housingMat = new THREE.MeshLambertMaterial({ color: COLORS.housing, side: THREE.DoubleSide });
+  private plateMat = new THREE.MeshLambertMaterial({ color: COLORS.backplate, side: THREE.DoubleSide });
+  private redMat = new THREE.MeshBasicMaterial({ color: COLORS.red, side: THREE.DoubleSide });
+  private amberMat = new THREE.MeshBasicMaterial({ color: COLORS.amber, side: THREE.DoubleSide });
+  private greenMat = new THREE.MeshBasicMaterial({ color: COLORS.green, side: THREE.DoubleSide });
 
   private boxGeo = new THREE.BoxGeometry(1, 1, 1);
   private lampGeo = new THREE.CylinderGeometry(1, 1, 1, 20);
