@@ -25,7 +25,9 @@ const initialLat = rawLat !== null && rawLat.trim() !== '' ? Number(rawLat) : Na
 const startLon = Number.isFinite(initialLon) && Math.abs(initialLon) <= 180 ? initialLon : DEFAULT_CENTER[0];
 const startLat = Number.isFinite(initialLat) && Math.abs(initialLat) <= 85 ? initialLat : DEFAULT_CENTER[1];
 const AIM_MAX_M = 18;
-const BASE_SPEED = 2.3; // м/с при ×1
+// Базовая скорость ×1 ≈ 8.3 км/ч; ×12 — ровно 100 км/ч (27.78 м/с).
+const MAX_SPEED_KMH = 100;
+const BASE_SPEED = MAX_SPEED_KMH / 3.6 / 12; // м/с при ×1 (≈ 2.315)
 // Свободная камера вокруг человечка: yaw/pitch крутятся мышью, зум — колесом.
 const CAM_PITCH_DEFAULT = 62;
 const CAM_PITCH_MIN = 28;
@@ -545,6 +547,8 @@ async function updateAddress(force = false): Promise<void> {
   if (!force && lastGeocodePoint) {
     const moved = Math.hypot((player.lon - lastGeocodePoint[0]) * metersPerLon(player.lat), (player.lat - lastGeocodePoint[1]) * M_PER_LAT);
     if (moved < 25 && now - lastGeocodeAt < 60000) return;
+    // На большой скорости (до 100 км/ч) не дёргаем Nominatim чаще раза в 1.5 с.
+    if (now - lastGeocodeAt < 1500) return;
   }
   lastGeocodePoint = [player.lon, player.lat];
   lastGeocodeAt = now;
@@ -1633,7 +1637,7 @@ function frame(now: number): void {
       player.lon += (player.vx * dt) / metersPerLon(player.lat);
       player.lat += (player.vz * dt) / M_PER_LAT;
       moving = motion.grounded && speed > 0.5;
-      if (speed > 0.3) walkPhase += dt * (motion.grounded ? 7.5 + speedMul * 2.2 : 3.0);
+      if (speed > 0.3) walkPhase += dt * (motion.grounded ? Math.min(26, 7.5 + speedMul * 2.2) : 3.0);
     }
 
     // Вертикальная физика прыжка.
@@ -1860,7 +1864,7 @@ for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.spee
   btn.addEventListener('click', () => {
     speedMul = Number(btn.dataset.speed) || 2;
     updateSpeedButtons();
-    setStatus('Скорость передвижения ×' + speedMul);
+    setStatus('Скорость передвижения ×' + speedMul + ' — ' + Math.round(BASE_SPEED * speedMul * 3.6) + ' км/ч');
   });
 }
 function updateSpeedButtons(): void {

@@ -239,7 +239,7 @@ aside#left-panel, aside#right-panel {
 #tool-delete { background: var(--red); }
 #tool-cancel { background: var(--orange); }
 .speed-btn {
-  min-width: 52px; height: 31px; padding: 0 9px; border: 2.5px solid var(--ink);
+  min-width: 46px; height: 31px; padding: 0 8px; border: 2.5px solid var(--ink);
   border-radius: 11px 8px 11px 9px / 9px 11px 8px 10px;
   background: var(--cyan); color: var(--ink); font-weight: 900; font-size: 12px; cursor: pointer;
   box-shadow: 0 3px 0 var(--ink), inset 0 2px 0 rgba(255, 255, 255, 0.3);
@@ -248,5 +248,7 @@ aside#left-panel, aside#right-panel {
 .speed-btn[data-speed="1"] { background: var(--green); }
 .speed-btn[data-speed="2"] { background: var(--cyan); }
 .speed-btn[data-speed="4"] { background: var(--pink); }
+.speed-btn[data-speed="8"] { background: var(--orange); }
+.speed-btn[data-speed="12"] { background: var(--red); }
 .speed-btn:hover { transform: translateY(-1px) rotate(-1deg); filter: brightness(1.08); }
 .speed-btn.active { outline: 3px solid #fff; outline-offset: 2px; transform: rotate(1deg); }
