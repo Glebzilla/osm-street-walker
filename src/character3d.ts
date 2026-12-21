@@ -40,6 +40,7 @@ export class CharacterLayer implements CustomLayerInterface {
   private model = new THREE.Group();
   private local = new THREE.Group();
   private body = new THREE.Group();
+  private headGroup: THREE.Group | null = null;
   private legL = new THREE.Group();
   private legR = new THREE.Group();
   private armL = new THREE.Group();
@@ -114,6 +115,7 @@ export class CharacterLayer implements CustomLayerInterface {
     this.legR = new THREE.Group();
     this.armL = new THREE.Group();
     this.armR = new THREE.Group();
+    this.headGroup = null;
   }
 
   private buildModel(config: CharacterConfig): void {
@@ -155,27 +157,31 @@ export class CharacterLayer implements CustomLayerInterface {
       this.body.add(group);
     }
 
-    // Голова и шея.
-    this.box(this.body, 0.12, 0.1, 0.12, 0, 1.57, 0, skin);
-    this.sphere(this.body, 0.145, 0, 1.72, 0, skin, 1, 1.08, 1);
-    this.sphere(this.body, 0.022, -0.055, 1.76, 0.128, dark);
-    this.sphere(this.body, 0.022, 0.055, 1.76, 0.128, dark);
+    // Голова и шея — в отдельной группе с шарниром в шее (y = 1.6): в покое герой вертит головой.
+    const head = new THREE.Group();
+    head.position.set(0, 1.6, 0);
+    this.body.add(head);
+    this.headGroup = head;
+    this.box(head, 0.12, 0.1, 0.12, 0, -0.03, 0, skin);
+    this.sphere(head, 0.145, 0, 0.12, 0, skin, 1, 1.08, 1);
+    this.sphere(head, 0.022, -0.055, 0.16, 0.128, dark);
+    this.sphere(head, 0.022, 0.055, 0.16, 0.128, dark);
 
     if (config.gender === 'girl') {
       // У девочки кепки нет: объёмные волосы сверху и сзади, чёлка и два хвостика с бантиками
       // (цвет из настроек «кепки» используется для бантиков).
-      this.sphere(this.body, 0.165, 0, 1.8, -0.025, hair, 1.04, 0.8, 1.06);
-      this.sphere(this.body, 0.155, 0, 1.68, -0.06, hair, 1.08, 1.12, 0.85);
-      this.box(this.body, 0.3, 0.07, 0.06, 0, 1.835, 0.125, hair);
+      this.sphere(head, 0.165, 0, 0.2, -0.025, hair, 1.04, 0.8, 1.06);
+      this.sphere(head, 0.155, 0, 0.08, -0.06, hair, 1.08, 1.12, 0.85);
+      this.box(head, 0.3, 0.07, 0.06, 0, 0.235, 0.125, hair);
       for (const side of [-1, 1]) {
-        this.sphere(this.body, 0.07, side * 0.17, 1.65, -0.04, hair);
-        this.box(this.body, 0.08, 0.32, 0.08, side * 0.19, 1.42, -0.04, hair);
-        this.sphere(this.body, 0.05, side * 0.2, 1.57, -0.04, cap);
+        this.sphere(head, 0.07, side * 0.17, 0.05, -0.04, hair);
+        this.box(head, 0.08, 0.32, 0.08, side * 0.19, -0.18, -0.04, hair);
+        this.sphere(head, 0.05, side * 0.2, -0.03, -0.04, cap);
       }
     } else {
       // Кепка: козырёк вперёд (+Z) и купол.
-      this.box(this.body, 0.34, 0.045, 0.26, 0, 1.86, 0.12, cap);
-      this.sphere(this.body, 0.158, 0, 1.82, 0, cap, 1, 0.62, 1);
+      this.box(head, 0.34, 0.045, 0.26, 0, 0.26, 0.12, cap);
+      this.sphere(head, 0.158, 0, 0.22, 0, cap, 1, 0.62, 1);
     }
   }
 
@@ -197,18 +203,29 @@ export class CharacterLayer implements CustomLayerInterface {
     this.local.rotation.y = headingRad;
     const air = this.airborne;
     const ground = 1 - air;
+    // Покой (стоим на месте): лёгкое покачивание, переминание, «дыхание», повороты головы и рук —
+    // как у человечков на остановках. walkPhase в покое тоже идёт (часы анимации).
+    const idleW = (1 - this.moving) * ground;
+    const it = walkPhase;
     const swing = Math.sin(walkPhase) * 0.72 * this.moving * ground;
-    const idle = Math.sin(walkPhase * 0.35) * 0.04 * (1 - this.moving) * ground;
     // В воздухе: ноги разведены (одна вперёд, другая назад), руки раскинуты в стороны.
-    this.legL.rotation.x = swing + idle - 0.55 * air;
-    this.legR.rotation.x = -swing - idle + 0.45 * air;
-    this.armL.rotation.x = (-swing * 0.9 - idle) * ground - 0.4 * air;
-    this.armR.rotation.x = (swing * 0.9 + idle) * ground - 0.4 * air;
-    this.armL.rotation.z = -0.8 * air;
-    this.armR.rotation.z = 0.8 * air;
-    this.body.position.y = (this.moving ? Math.abs(Math.sin(walkPhase)) * 0.05 : 0) * ground;
-    // Корпус чуть наклоняется вперёд при беге.
+    this.legL.rotation.x = swing - 0.55 * air + Math.sin(it * 0.8) * 0.03 * idleW;
+    this.legR.rotation.x = -swing + 0.45 * air - Math.sin(it * 0.8) * 0.03 * idleW;
+    this.armL.rotation.x = -swing * 0.9 - 0.4 * air + Math.sin(it * 0.95) * 0.14 * idleW;
+    this.armR.rotation.x = swing * 0.9 - 0.4 * air - Math.sin(it * 0.95 + 0.5) * 0.14 * idleW;
+    this.armL.rotation.z = -0.8 * air - 0.05 * idleW - Math.max(0, Math.sin(it * 0.7)) * 0.06 * idleW;
+    this.armR.rotation.z = 0.8 * air + 0.05 * idleW + Math.max(0, Math.sin(it * 0.7 + 2)) * 0.06 * idleW;
+    // Корпус: при беге наклоняется вперёд, в покое — покачивается и «дышит».
+    const stepBob = (this.moving ? Math.abs(Math.sin(walkPhase)) * 0.05 : 0) * ground;
+    this.body.position.y = stepBob + Math.sin(it * 1.5) * 0.012 * idleW;
+    this.body.position.x = Math.sin(it * 0.8) * 0.035 * idleW;
+    this.body.rotation.y = Math.sin(it * 0.4) * 0.14 * idleW;
+    this.body.rotation.z = Math.sin(it * 0.8 + 0.6) * 0.028 * idleW;
     this.body.rotation.x = this.moving * 0.12 * ground + 0.06 * air;
+    if (this.headGroup) {
+      this.headGroup.rotation.y = Math.sin(it * 0.7 + 1.1) * 0.5 * idleW;
+      this.headGroup.rotation.x = Math.sin(it * 0.6) * 0.07 * idleW;
+    }
   }
 
   onAdd(map: MapLibreMap, gl: WebGLRenderingContext | WebGL2RenderingContext): void {

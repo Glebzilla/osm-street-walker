@@ -37,6 +37,20 @@ const CAM_PITCH_MAX = 82;
 const CAM_AHEAD_M = 3.6;
 const ORBIT_DEG_PER_PX = 0.28; // поворот камеры на пиксель перетаскивания по горизонтали
 const PITCH_DEG_PER_PX = 0.2; // наклон камеры на пиксель по вертикали
+// Позиция, ракурс камеры, направление героя и зум сохраняются в адресной строке (lon, lat, yaw, pitch, heading, zoom):
+// перезагрузка страницы возвращает ровно туда же и с тем же видом, а ссылкой можно поделиться.
+const ZOOM_DEFAULT = 19.9;
+const numParam = (name: string): number | null => {
+  const raw = params.get(name);
+  if (raw === null || raw.trim() === '') return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+};
+const normDeg = (value: number): number => ((value % 360) + 360) % 360;
+const startZoom = Math.max(15, Math.min(21, numParam('zoom') ?? ZOOM_DEFAULT));
+const startYaw = normDeg(numParam('yaw') ?? 0);
+const startPitch = Math.max(CAM_PITCH_MIN, Math.min(CAM_PITCH_MAX, numParam('pitch') ?? CAM_PITCH_DEFAULT));
+const startHeading = normDeg(numParam('heading') ?? startYaw);
 // Прыжки и «распрыг» (bunny hop в духе Quake/CS): серия прыжков без паузы на земле разгоняет и поднимает выше.
 const GRAVITY = 20; // м/с²
 const JUMP_BASE_HEIGHT = 0.95; // высота обычного прыжка, м (герой ~1.9 м)
@@ -86,9 +100,9 @@ const deletedWays = new Set<number>();
 let nextNodeId = -100001;
 let nextWayId = -10001;
 
-const player = { lon: startLon, lat: startLat, heading: 0, vx: 0, vz: 0 };
+const player = { lon: startLon, lat: startLat, heading: startHeading, vx: 0, vz: 0 };
 /** Камера: yaw — куда она смотрит (0 — север), pitch — наклон. Крутится только мышью, за персонажем не доворачивается. */
-const cam = { yaw: 0, pitch: CAM_PITCH_DEFAULT };
+const cam = { yaw: startYaw, pitch: startPitch };
 /** Вертикальная физика и серия прыжков («распрыг»). */
 const motion = { z: 0, vy: 0, grounded: true, landAt: -1e9, lastJumpAt: -1e9, chain: 0 };
 const keys = new Set<string>();
@@ -171,9 +185,9 @@ const map = new maplibregl.Map({
     layers: [{ id: 'esri', type: 'raster', source: 'esri' }],
   } as never,
   center: [player.lon, player.lat],
-  zoom: 19.9,
-  pitch: 62,
-  bearing: player.heading,
+  zoom: startZoom,
+  pitch: startPitch,
+  bearing: startYaw,
   attributionControl: false,
   dragPan: false,
   dragRotate: false,
@@ -541,6 +555,31 @@ function updateCamera(): void {
   const centerLat = player.lat + (Math.cos(rad) * CAM_AHEAD_M) / M_PER_LAT;
   map.jumpTo({ center: [centerLon, centerLat], bearing: cam.yaw, pitch: cam.pitch });
   coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
+}
+
+let urlSyncAt = 0;
+let urlSyncKey = '';
+/** Пишем координаты, углы камеры (yaw/pitch), направление героя и зум в адресную строку — без перезагрузки страницы. */
+function syncUrlToAddressBar(force = false): void {
+  const now = performance.now();
+  if (!force && now - urlSyncAt < 350) return;
+  const state: Record<string, string> = {
+    lon: player.lon.toFixed(6),
+    lat: player.lat.toFixed(6),
+    yaw: cam.yaw.toFixed(1),
+    pitch: cam.pitch.toFixed(1),
+    heading: player.heading.toFixed(1),
+    zoom: map.getZoom().toFixed(2),
+  };
+  const key = Object.values(state).join('|');
+  if (key === urlSyncKey) return;
+  urlSyncAt = now;
+  urlSyncKey = key;
+  const url = new URL(window.location.href);
+  for (const [name, value] of Object.entries(state)) url.searchParams.set(name, value);
+  try {
+    window.history.replaceState(null, '', url.toString());
+  } catch { /* например, file:// или запрет history API — не критично */ }
 }
 function updateAimFromPointer(): void {
   try {
@@ -1688,6 +1727,8 @@ function frame(now: number): void {
       moving = motion.grounded && speed > 0.5;
       if (speed > 0.3) walkPhase += dt * (motion.grounded ? Math.min(26, 7.5 + speedMul * 2.2) : 3.0);
     }
+    // Часы анимации идут и в покое: герой на месте покачивается, переминается, вертит головой.
+    if (motion.grounded) walkPhase += dt * (1 - (speed > 0.3 ? 1 : 0)) * 1.7;
 
     // Вертикальная физика прыжка.
     if (!motion.grounded) {
@@ -1720,6 +1761,7 @@ function frame(now: number): void {
   updateAimFromPointer();
   characterLayer.setPose(player.lon, player.lat, (player.heading * Math.PI) / 180, walkPhase, moving, motion.z, motion.grounded);
   coordsEl.textContent = player.lat.toFixed(6) + ', ' + player.lon.toFixed(6);
+  syncUrlToAddressBar();
   map.triggerRepaint();
   requestAnimationFrame(frame);
 }
