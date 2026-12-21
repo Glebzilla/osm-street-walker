@@ -5,6 +5,7 @@ import './style.css';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { CharacterLayer, DEFAULT_CHARACTER, type CharacterConfig } from './character3d';
 import { fetchBBox } from './osm/api';
+import { Signals3DLayer } from './render/signals3d';
 import { emptyData, type BBox, type LonLat, type OsmData, type OsmNode, type OsmWay } from './osm/types';
 import {
   PRESETS, PRESET_BY_ID, presetsForGeom, findMatchingPreset, tagValuesFor, iconForTagKey,
@@ -149,6 +150,7 @@ map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-rig
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
 
 const characterLayer = new CharacterLayer(characterConfig);
+const signalsLayer = new Signals3DLayer();
 
 // ── Геометрия / классификация ────────────────────────────────────────────────
 function isWayDeleted(id: number): boolean { return deletedWays.has(id); }
@@ -263,8 +265,8 @@ function pointInBBox(b: BBox, lon: number, lat: number): boolean {
 function isSelected(kind: SelKind, id: number): boolean {
   return !!selection && selection.kind === kind && selection.id === id;
 }
-function featureCollection(features: object[]): { type: 'FeatureCollection'; features: object[] } {
-  return { type: 'FeatureCollection', features };
+function featureCollection(features: object[]): GeoJSON.FeatureCollection {
+  return { type: 'FeatureCollection', features } as unknown as GeoJSON.FeatureCollection;
 }
 function polyFeature(way: OsmWay, coords: LonLat[], color: string, selected: boolean): object {
   const ring = coords.slice();
@@ -320,7 +322,7 @@ function buildWorldFeatures() {
   }
   return { polys, lines, nodes };
 }
-function setSourceData(id: string, fc: { type: 'FeatureCollection'; features: object[] }): void {
+function setSourceData(id: string, fc: GeoJSON.FeatureCollection): void {
   const src = map.getSource(id) as GeoJSONSource | undefined;
   if (src) src.setData(fc);
 }
@@ -332,8 +334,21 @@ function refreshWorld(): void {
   setSourceData('poly-fill', featureCollection(polys));
   setSourceData('lines', featureCollection(lines));
   setSourceData('nodes', featureCollection(nodes));
+  refreshSignals();
   refreshDraft();
   refreshAim();
+}
+/** Зебры, светофоры, знаки STOP/«уступите дорогу» и шахматка «лежачих полицейских» — слоями как в OSM Transit Editor. */
+function refreshSignals(): void {
+  const liveNodes = new Map<number, OsmNode>();
+  for (const [id, node] of data.nodes) {
+    if (!isNodeDeleted(id)) liveNodes.set(id, node);
+  }
+  const liveWays = new Map<number, OsmWay>();
+  for (const [id, way] of data.ways) {
+    if (!isWayDeleted(id)) liveWays.set(id, way);
+  }
+  signalsLayer.setData({ nodes: liveNodes, ways: liveWays, relations: data.relations });
 }
 function scheduleRefresh(): void {
   if (refreshPending) return;
@@ -416,6 +431,8 @@ map.on('load', () => {
     paint: { 'circle-radius': 11, 'circle-color': 'rgba(77,181,255,0.18)', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2.2 } } as never);
   map.addLayer({ id: 'aim-dot', type: 'circle', source: 'aim',
     paint: { 'circle-radius': 3.5, 'circle-color': '#4db5ff', 'circle-stroke-color': '#0b1320', 'circle-stroke-width': 1.5 } } as never);
+  signalsLayer.attach(map);
+  signalsLayer.setCalmingVisible(true);
   map.addLayer(characterLayer as never);
   refreshWorld();
   updateAimFromPointer();
@@ -1650,6 +1667,10 @@ document.addEventListener('click', (event) => {
     }
   }
 });
+
+if (import.meta.env.DEV) {
+  (window as unknown as Record<string, unknown>).__walker = { map, data, player, signalsLayer, selectObject, refreshWorld, setDrawGeom, PRESET_BY_ID };
+}
 
 // Начальные данные/инициализация
 renderPresets();
