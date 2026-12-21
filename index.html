@@ -26,11 +26,15 @@
         <button type="button" class="geom-tab" data-geom="line" title="Линия (2)">╱</button>
         <button type="button" class="geom-tab" data-geom="area" title="Площадь (3)">▱</button>
       </div>
-      <div class="section-title">Типы объектов</div>
+      <div class="section-title section-title-row">
+        <span>Типы объектов</span>
+        <button type="button" id="custom-preset-add" class="mini-btn" title="Создать свой пресет: название, иконка, геометрия и набор тегов">＋ Свой</button>
+      </div>
       <div id="preset-list"></div>
       <div id="selected-box" class="selected-box hidden">
         <div class="section-title">Теги объекта <span id="selected-kind"></span></div>
         <div id="selected-tags"></div>
+        <button type="button" id="save-as-preset-btn" class="tag-add" title="Сохранить теги выбранного объекта как свой пресет">⭐ В пресеты</button>
       </div>
       <div class="left-tools" role="toolbar" aria-label="Действия с выбранным">
         <button type="button" class="tool-btn" id="tool-move" title="Двигать выбранную точку (M)">↔</button>
@@ -51,18 +55,77 @@
       <button id="export-btn" type="button" title="Скачать изменения в формате .osm (как changes.osm)">⬇ Экспорт .osm</button>
     </aside>
 
-    <div id="bottom-bar" class="speed-bar" role="toolbar" aria-label="Скорость передвижения">
-      <button type="button" class="speed-btn" data-speed="1" title="Скорость ×1 — 8 км/ч (шаг)">×1</button>
-      <button type="button" class="speed-btn active" data-speed="2" title="Скорость ×2 — 17 км/ч (бег)">×2</button>
-      <button type="button" class="speed-btn" data-speed="4" title="Скорость ×4 — 33 км/ч (велосипед)">×4</button>
-      <button type="button" class="speed-btn" data-speed="8" title="Скорость ×8 — 67 км/ч (авто)">×8</button>
-      <button type="button" class="speed-btn" data-speed="12" title="Скорость ×12 — 100 км/ч (максимум)">×12</button>
+    <div id="bottom-bar" class="speed-bar" role="toolbar" aria-label="Скорость передвижения, избранные пресеты и телепорт">
+      <div class="bottom-row">
+        <button type="button" class="speed-btn" data-speed="1" title="Скорость ×1 — 8 км/ч (шаг)">×1</button>
+        <button type="button" class="speed-btn active" data-speed="2" title="Скорость ×2 — 17 км/ч (бег)">×2</button>
+        <button type="button" class="speed-btn" data-speed="4" title="Скорость ×4 — 33 км/ч (велосипед)">×4</button>
+        <button type="button" class="speed-btn" data-speed="8" title="Скорость ×8 — 67 км/ч (авто)">×8</button>
+        <button type="button" class="speed-btn" data-speed="12" title="Скорость ×12 — 100 км/ч (максимум)">×12</button>
+        <span class="tool-sep hidden" id="fav-sep"></span>
+        <div id="fav-bar" class="fav-bar hidden" role="group" aria-label="Избранные пресеты"></div>
+        <span class="tool-sep"></span>
+        <button type="button" class="speed-btn teleport-btn" id="teleport-btn" title="Телепорт (T) — ввести город или координаты">🌀</button>
+      </div>
     </div>
 
     <div id="status-msg"></div>
     <div id="loading" class="loading hidden">Загрузка OSM…</div>
     <div id="ring-menu" class="ring-menu hidden" role="menu"></div>
     <div id="ring-info" class="ring-info hidden"></div>
+
+    <div id="preset-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preset-title">
+      <div class="modal-card preset-card">
+        <h2 id="preset-title">Свой пресет</h2>
+        <p class="hint" id="preset-hint">Название, иконка, геометрия и набор тегов. Пресет появится слева в «Мои пресеты»; звёздочкой ☆ его можно закрепить на нижней панели.</p>
+        <div class="preset-form">
+          <div class="preset-row-fields">
+            <label class="preset-field preset-field-name"><span class="row-label">Название</span>
+              <input id="preset-name" type="text" maxlength="48" placeholder="Например: Моя зебра" autocomplete="off" />
+            </label>
+            <label class="preset-field preset-field-icon"><span class="row-label">Иконка</span>
+              <input id="preset-icon" type="text" maxlength="4" placeholder="🧩" autocomplete="off" />
+            </label>
+          </div>
+          <div id="preset-emoji-row" class="preset-emoji-row" aria-label="Быстрый выбор иконки"></div>
+          <div class="char-row">
+            <div class="row-label">Геометрия</div>
+            <div class="gender-row" id="preset-geom-row">
+              <button type="button" class="gender-btn" data-geom="point">● Точка</button>
+              <button type="button" class="gender-btn" data-geom="line">╱ Линия</button>
+              <button type="button" class="gender-btn" data-geom="area">▱ Площадь</button>
+            </div>
+          </div>
+          <div class="char-row">
+            <div class="row-label">Теги <button type="button" id="preset-from-selection" class="mini-btn" title="Заполнить теги с выбранного объекта">⤵ С выбранного</button></div>
+            <div id="preset-tags" class="preset-tags"></div>
+            <button type="button" id="preset-tag-add" class="tag-add" style="height:24px">＋ Добавить тег</button>
+          </div>
+        </div>
+        <div id="preset-status" class="teleport-status" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button type="button" id="preset-delete" class="secondary hidden" style="background: var(--red)">Удалить</button>
+          <span style="flex:1"></span>
+          <button type="button" id="preset-cancel" class="secondary">Отмена</button>
+          <button type="button" id="preset-save" class="primary">💾 Сохранить</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="teleport-flash" class="teleport-flash" aria-hidden="true"></div>
+
+    <div id="teleport-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="teleport-title">
+      <div class="modal-card teleport-card">
+        <h2 id="teleport-title">🌀 Телепорт</h2>
+        <p class="hint">Введите город — перенесёмся в его точку place (центр населённого пункта), или координаты «широта, долгота» (например, 55.7963, 49.1064).</p>
+        <input id="teleport-input" type="text" autocomplete="off" spellcheck="false" placeholder="Город или координаты: 55.7963, 49.1064" />
+        <div id="teleport-status" class="teleport-status" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button type="button" id="teleport-cancel" class="secondary">Отмена</button>
+          <button type="button" id="teleport-go" class="primary">✨ Телепорт</button>
+        </div>
+      </div>
+    </div>
 
     <div id="char-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="char-title">
       <div class="modal-card">

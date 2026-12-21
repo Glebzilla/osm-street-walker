@@ -2,6 +2,8 @@ export type GeomKind = 'point' | 'line' | 'area';
 
 export interface Preset {
   id: string;
+  /** Свой пресет пользователя (хранится в localStorage). */
+  custom?: boolean;
   label: string;
   icon: string;
   geom: GeomKind;

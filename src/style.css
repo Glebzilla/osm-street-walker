@@ -255,3 +255,66 @@ aside#left-panel, aside#right-panel {
 .speed-btn[data-speed="12"] { background: var(--red); }
 .speed-btn:hover { transform: translateY(-1px) rotate(-1deg); filter: brightness(1.08); }
 .speed-btn.active { outline: 3px solid #fff; outline-offset: 2px; transform: rotate(1deg); }
+
+/* ── Телепорт: кнопка на нижней панели, окошко ввода и вспышка ── */
+.teleport-btn { background: var(--purple) !important; min-width: 44px; font-size: 17px; }
+.teleport-card { width: min(480px, 100%); }
+#teleport-input {
+  width: 100%; height: 42px; padding: 6px 12px; font-size: 15px; font-weight: 600;
+  border: 2.5px solid #2d4162; border-radius: 10px; background: #0b1320; color: #e8f0ff; outline: none;
+}
+#teleport-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(75, 227, 224, 0.25); }
+#teleport-input::placeholder { color: #62738f; font-weight: 500; }
+.teleport-status { min-height: 20px; margin-top: 7px; font-size: 12px; line-height: 1.35; color: #9fb7d8; }
+.teleport-status.error { color: #ffb0bc; }
+.teleport-flash {
+  position: fixed; inset: 0; z-index: 90; pointer-events: none; opacity: 0; will-change: transform, opacity;
+  background: radial-gradient(circle at 50% 55%, #ffffff 0%, #fffbe2 30%, #bfe4ff 55%, rgba(122, 167, 255, 0.6) 72%, rgba(122, 167, 255, 0) 100%);
+}
+.teleport-flash.play { animation: teleport-flash 1.05s ease-out forwards; }
+@keyframes teleport-flash {
+  0% { opacity: 0; transform: scale(0.25); }
+  16% { opacity: 1; transform: scale(0.95); }
+  26% { opacity: 1; transform: scale(1.08); }
+  100% { opacity: 0; transform: scale(1.9); }
+}
+
+/* ── Свои пресеты, звёздочки избранного и панель избранных пресетов внизу ── */
+.section-title-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.mini-btn { padding: 2px 6px; border: 2px solid var(--ink); border-radius: 7px; background: var(--cyan); color: var(--ink); font-size: 9.5px; font-weight: 800; cursor: pointer; letter-spacing: 0; text-transform: none; box-shadow: 0 2px 0 var(--ink); }
+.mini-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.preset-row { display: flex; align-items: stretch; gap: 3px; }
+.preset-row .preset-item { flex: 1; min-width: 0; }
+.preset-row .preset-item > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preset-tools { display: flex; gap: 2px; flex: none; align-items: center; }
+.preset-tool { width: 21px; height: 24px; padding: 0; border: 2px solid transparent; border-radius: 6px; background: rgba(255, 255, 255, 0.05); color: #9fb1cc; cursor: pointer; font-size: 12px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
+.preset-tool:hover { background: #1a273e; border-color: #35517e; color: #fff; }
+.preset-tool.star.on { color: var(--yellow); }
+.preset-tool.del:hover { background: #3a1a22; border-color: #b84a5c; color: #ffb0bc; }
+.bottom-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 5px; }
+.fav-bar { display: flex; align-items: center; gap: 4px; max-width: clamp(40px, calc(100vw - 900px), 320px); overflow-x: auto; padding: 1px 1px 3px; }
+@media (max-width: 960px) {
+  .bottom-row { flex-wrap: wrap; justify-content: center; row-gap: 5px; }
+  .fav-bar { order: -1; flex: 0 0 100%; justify-content: center; max-width: 100%; }
+  #fav-sep { display: none !important; }
+  #left-panel { bottom: 112px; }
+}
+.fav-bar.hidden, .tool-sep.hidden { display: none !important; }
+.fav-btn { min-width: 36px; width: 36px; padding: 0; font-size: 16px; flex: none; }
+#save-as-preset-btn { background: var(--yellow); }
+.preset-card { width: min(540px, 100%); }
+.preset-form { display: flex; flex-direction: column; gap: 8px; }
+.preset-row-fields { display: flex; gap: 8px; }
+.preset-field { display: flex; flex-direction: column; gap: 4px; }
+.preset-field-name { flex: 1; min-width: 0; }
+.preset-field-icon { width: 74px; }
+.preset-field input { height: 34px; padding: 4px 8px; font-size: 13px; font-weight: 600; border: 2.5px solid #2d4162; border-radius: 8px; background: #0b1320; color: #e8f0ff; outline: none; min-width: 0; }
+.preset-field input:focus { border-color: var(--cyan); }
+.preset-field-icon input { text-align: center; font-size: 18px; }
+.preset-emoji-row { display: flex; flex-wrap: wrap; gap: 4px; }
+.preset-emoji-btn { width: 28px; height: 28px; padding: 0; border: 2px solid transparent; border-radius: 7px; background: rgba(255, 255, 255, 0.06); cursor: pointer; font-size: 15px; line-height: 1; }
+.preset-emoji-btn:hover { border-color: var(--cyan); background: #1a273e; }
+.preset-tags { display: flex; flex-direction: column; gap: 4px; max-height: 170px; overflow: auto; }
+.preset-tags .tag-line input { height: 26px; font-size: 11px; }
+.preset-tags .tag-remove { height: 26px; width: 26px; }
+.row-label .mini-btn { margin-left: 6px; }

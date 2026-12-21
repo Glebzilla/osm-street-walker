@@ -94,6 +94,26 @@ const ringInfoEl = $id('ring-info');
 const charModalEl = $id('char-modal');
 const charFormEl = $id('char-form');
 const charPreviewEl = $id<HTMLCanvasElement>('char-preview');
+const teleportModalEl = $id('teleport-modal');
+const teleportInputEl = $id<HTMLInputElement>('teleport-input');
+const teleportStatusEl = $id('teleport-status');
+const teleportGoBtn = $id<HTMLButtonElement>('teleport-go');
+const teleportFlashEl = $id('teleport-flash');
+const favBarEl = $id('fav-bar');
+const favSepEl = $id('fav-sep');
+const presetModalEl = $id('preset-modal');
+const presetTitleEl = $id('preset-title');
+const presetNameEl = $id<HTMLInputElement>('preset-name');
+const presetIconEl = $id<HTMLInputElement>('preset-icon');
+const presetEmojiRowEl = $id('preset-emoji-row');
+const presetGeomRowEl = $id('preset-geom-row');
+const presetTagsEl = $id('preset-tags');
+const presetFromSelectionBtn = $id<HTMLButtonElement>('preset-from-selection');
+const presetTagAddBtn = $id<HTMLButtonElement>('preset-tag-add');
+const presetDeleteBtn = $id<HTMLButtonElement>('preset-delete');
+const presetStatusEl = $id('preset-status');
+const saveAsPresetBtn = $id<HTMLButtonElement>('save-as-preset-btn');
+const customPresetAddBtn = $id<HTMLButtonElement>('custom-preset-add');
 
 // ── Состояние мира ───────────────────────────────────────────────────────────
 const data: OsmData = emptyData();
@@ -115,6 +135,8 @@ const motion = { z: 0, vy: 0, grounded: true, landAt: -1e9, lastJumpAt: -1e9, ch
 let vaultState: { sx: number; sz: number; ex: number; ez: number; start: number; dur: number; peak: number } | null = null;
 const keys = new Set<string>();
 let spaceHeld = false;
+/** Идёт телепорт (вспышка): ввод заблокирован до конца эффекта. */
+let teleporting = false;
 let speedMul = 2;
 let walkPhase = 0;
 
@@ -703,6 +725,132 @@ async function updateAddress(force = false): Promise<void> {
   }
 }
 
+// ── Телепорт: город (точка place) или координаты + вспышка ──────────────────
+interface TeleportPlace { lat: number; lon: number; label: string; }
+
+/** Координаты из строки: «55.7963, 49.1064», «55.7963 49.1064», «geo:55.79,49.10». */
+function parseTeleportCoords(raw: string): { lat: number; lon: number } | null {
+  const s = raw.trim().replace(/^geo:/i, '').replace(/;/g, ' ').replace(/\s+/g, ' ');
+  const match = s.match(/^([+-]?\d+(?:[.,]\d+)?)\s*[,\s]\s*([+-]?\d+(?:[.,]\d+)?)$/);
+  if (!match) return null;
+  const a = Number(match[1].replace(',', '.')), b = Number(match[2].replace(',', '.'));
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  // Обычно «широта, долгота»; если первое число явно не широта (|a| > 90) — меняем местами.
+  if (Math.abs(a) <= 90 && Math.abs(b) <= 180) return { lat: a, lon: b };
+  if (Math.abs(a) <= 180 && Math.abs(b) <= 90) return { lat: b, lon: a };
+  return null;
+}
+
+/**
+ * Поиск через Nominatim: сначала только населённые пункты (featureType=settlement — точка place:
+ * city/town/village/hamlet…), если ничего не нашли — обычный поиск (адрес, достопримечательность).
+ */
+async function geocodeTeleport(query: string): Promise<TeleportPlace | null> {
+  const fetchSearch = async (extra: string): Promise<Array<{ lat: string; lon: string; display_name?: string; name?: string }>> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 9000);
+    try {
+      const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=1&accept-language=ru'
+        + '&q=' + encodeURIComponent(query) + extra;
+      const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: controller.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      return Array.isArray(json) ? json : [];
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+  let list = await fetchSearch('&featureType=settlement');
+  if (list.length === 0) list = await fetchSearch('');
+  if (list.length === 0) return null;
+  const best = list[0];
+  const lat = Number(best.lat), lon = Number(best.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const label = (best.name || (best.display_name ?? query).split(',')[0] || query).trim();
+  return { lat, lon, label };
+}
+
+function setTeleportStatus(text: string, error = false): void {
+  teleportStatusEl.textContent = text;
+  teleportStatusEl.classList.toggle('error', error);
+}
+function openTeleportDialog(): void {
+  if (teleporting) return;
+  closeRing();
+  setTeleportStatus('');
+  teleportModalEl.classList.remove('hidden');
+  window.setTimeout(() => { teleportInputEl.focus(); teleportInputEl.select(); }, 30);
+}
+function closeTeleportDialog(): void {
+  teleportModalEl.classList.add('hidden');
+  teleportGoBtn.disabled = false;
+}
+async function submitTeleport(): Promise<void> {
+  if (teleporting || teleportGoBtn.disabled) return;
+  const raw = teleportInputEl.value.trim();
+  if (!raw) {
+    setTeleportStatus('Введите город или координаты — например, «Казань» или «55.7963, 49.1064».', true);
+    return;
+  }
+  const coords = parseTeleportCoords(raw);
+  if (coords) {
+    teleportModalEl.classList.add('hidden');
+    startTeleport(coords.lon, coords.lat, coords.lat.toFixed(5) + ', ' + coords.lon.toFixed(5));
+    return;
+  }
+  teleportGoBtn.disabled = true;
+  setTeleportStatus('Ищем «' + raw + '»…');
+  try {
+    const place = await geocodeTeleport(raw);
+    if (!place) {
+      setTeleportStatus('Не нашли «' + raw + '». Проверьте название или введите координаты «55.7963, 49.1064».', true);
+      return;
+    }
+    teleportModalEl.classList.add('hidden');
+    startTeleport(place.lon, place.lat, place.label);
+  } catch (error) {
+    setTeleportStatus('Не удалось найти: ' + (error instanceof Error ? error.message : String(error)), true);
+  } finally {
+    teleportGoBtn.disabled = false;
+  }
+}
+
+/** Перенос игрока со вспышкой: анимация вспышки стартует сразу, перенос — в её пике. */
+function startTeleport(lon: number, lat: number, label: string): void {
+  if (teleporting) return;
+  teleporting = true;
+  teleportModalEl.classList.add('hidden');
+  closeRing();
+  if (selection) clearSelection();
+  cancelDraft(true);
+  keys.clear();
+  spaceHeld = false;
+  teleportFlashEl.classList.remove('play');
+  void teleportFlashEl.offsetWidth; // перезапуск CSS-анимации
+  teleportFlashEl.classList.add('play');
+  setStatus('🌀 Телепорт: ' + label + '…');
+  window.setTimeout(() => {
+    // Перенос в пике вспышки.
+    vaultState = null;
+    motion.z = 0; motion.vy = 0; motion.grounded = true; motion.chain = 0; motion.landAt = -1e9; motion.lastJumpAt = -1e9;
+    player.vx = 0; player.vz = 0;
+    player.lon = lon; player.lat = lat;
+    lastLoadPoint = null;
+    lastAddressMove = [player.lon, player.lat];
+    lastGeocodePoint = null;
+    updateCamera();
+    updateAimFromPointer();
+    void ensureAreaAround(player.lon, player.lat);
+    void updateAddress(true);
+    syncUrlToAddressBar(true);
+  }, 270);
+  window.setTimeout(() => {
+    teleportFlashEl.classList.remove('play');
+    teleporting = false;
+    setStatus('🌀 Телепорт: ' + label);
+  }, 1150);
+}
+
 // ── История ──────────────────────────────────────────────────────────────────
 function pushHistory(label: string, undo: () => void, redo: () => void): void {
   historyEntries.splice(historyIndex);
@@ -770,9 +918,171 @@ function renderHistory(): void {
   }
 }
 
+// ── Свои пресеты и избранное на нижней панели ───────────────────────────────
+const CUSTOM_PRESETS_KEY = 'osm-street-walker.custom-presets.v1';
+const FAVORITES_KEY = 'osm-street-walker.favorites.v1';
+const CUSTOM_COLORS = ['#ff7ad9', '#4db5ff', '#5be37f', '#ffd84a', '#b589ff', '#ffa63d', '#4be3e0', '#ff5d6c'];
+const MAX_CUSTOM_PRESETS = 24;
+const MAX_FAVORITES = 10;
+const PRESET_EMOJIS = ['🧩', '⭐', '🚶', '🚦', '🛑', '🚧', '🧱', '🪵', '🌳', '🌲', '🌿', '🚪', '💡', '🪑', '🗑️', '🚌', '🏠', '🅿️', '⛲', '🦯', '📟', '❗'];
+
+function loadCustomPresets(): Preset[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PRESETS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as unknown;
+    if (!Array.isArray(arr)) return [];
+    const out: Preset[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const src = item as Partial<Preset>;
+      if (typeof src.id !== 'string' || !src.id.startsWith('custom:')) continue;
+      if (typeof src.label !== 'string' || !src.label.trim()) continue;
+      if (src.geom !== 'point' && src.geom !== 'line' && src.geom !== 'area') continue;
+      const tags: Record<string, string> = {};
+      if (src.tags && typeof src.tags === 'object') {
+        for (const [key, value] of Object.entries(src.tags as Record<string, unknown>)) {
+          if (key.trim() && (typeof value === 'string' || typeof value === 'number')) tags[key.trim()] = String(value);
+        }
+      }
+      out.push({
+        id: src.id, label: src.label.trim(),
+        icon: typeof src.icon === 'string' && src.icon.trim() ? src.icon.trim().slice(0, 4) : '🧩',
+        geom: src.geom, group: 'Мои пресеты',
+        color: typeof src.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(src.color) ? src.color : CUSTOM_COLORS[out.length % CUSTOM_COLORS.length],
+        tags, custom: true,
+      });
+      if (out.length >= MAX_CUSTOM_PRESETS) break;
+    }
+    return out;
+  } catch { return []; }
+}
+function saveCustomPresets(): void {
+  try { localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(customPresets)); } catch { /* ignore */ }
+}
+function loadFavoriteIds(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as unknown;
+    return Array.isArray(arr) ? arr.filter((v): v is string => typeof v === 'string').slice(0, MAX_FAVORITES) : [];
+  } catch { return []; }
+}
+function saveFavoriteIds(): void {
+  try { localStorage.setItem(FAVORITES_KEY, JSON.stringify(favoritePresetIds)); } catch { /* ignore */ }
+}
+
+let customPresets: Preset[] = loadCustomPresets();
+let favoritePresetIds: string[] = loadFavoriteIds().filter((id) => PRESET_BY_ID.has(id) || customPresets.some((p) => p.id === id));
+
+/** Пресет по id: сначала среди своих, потом среди встроенных. */
+function presetById(id: string | null | undefined): Preset | undefined {
+  if (!id) return undefined;
+  return customPresets.find((p) => p.id === id) ?? PRESET_BY_ID.get(id);
+}
+/** Все пресеты геометрии: свои (в начале) + встроенные. */
+function presetsForGeomAll(geom: GeomKind): Preset[] {
+  return [...customPresets.filter((p) => p.geom === geom), ...presetsForGeom(geom)];
+}
+function isFavoritePreset(id: string): boolean { return favoritePresetIds.includes(id); }
+function toggleFavoritePreset(id: string): void {
+  const preset = presetById(id);
+  if (!preset) return;
+  if (isFavoritePreset(id)) {
+    favoritePresetIds = favoritePresetIds.filter((x) => x !== id);
+    saveFavoriteIds();
+    renderPresets();
+    setStatus('Убрано с нижней панели: ' + preset.label);
+    return;
+  }
+  if (favoritePresetIds.length >= MAX_FAVORITES) {
+    setStatus('На панели уже максимум избранного (' + MAX_FAVORITES + '). Уберите лишнее: ПКМ по кнопке на панели или ☆ слева.', true);
+    return;
+  }
+  favoritePresetIds = [...favoritePresetIds, id];
+  saveFavoriteIds();
+  renderPresets();
+  setStatus('⭐ На нижней панели: ' + preset.icon + ' ' + preset.label);
+}
+
+/** Кнопки избранных пресетов на нижней панели (после скоростей, перед телепортом). */
+function renderFavorites(): void {
+  favBarEl.textContent = '';
+  const has = favoritePresetIds.length > 0;
+  favBarEl.classList.toggle('hidden', !has);
+  favSepEl.classList.toggle('hidden', !has);
+  for (const id of favoritePresetIds) {
+    const preset = presetById(id);
+    if (!preset) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'speed-btn fav-btn' + (activePresetId === id ? ' active' : '');
+    btn.dataset.preset = id;
+    btn.style.background = preset.color || 'var(--cyan)';
+    btn.title = preset.icon + ' ' + preset.label + ' — ' + Object.entries(preset.tags).map(([k, v]) => k + '=' + v).join(', ')
+      + ' · клик — выбрать для рисования, ПКМ — убрать с панели';
+    btn.textContent = preset.icon;
+    btn.addEventListener('click', () => choosePreset(id));
+    btn.addEventListener('contextmenu', (event) => { event.preventDefault(); toggleFavoritePreset(id); });
+    favBarEl.appendChild(btn);
+  }
+}
+
 // ── Левый список типов ───────────────────────────────────────────────────────
 function renderPresets(): void {
   presetListEl.textContent = '';
+  const makeRow = (preset: Preset, colorIdx: number): void => {
+    const row = document.createElement('div');
+    row.className = 'preset-row';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'preset-item' + (activePresetId === preset.id ? ' active' : '') + (drawGeom && drawGeom !== preset.geom ? ' dim' : '');
+    btn.dataset.preset = preset.id;
+    btn.style.setProperty('--c', preset.color || MARKER_COLORS[colorIdx % MARKER_COLORS.length]);
+    btn.title = preset.label + ' · ' + Object.entries(preset.tags).map(([k, v]) => k + '=' + v).join(', ');
+    const icon = document.createElement('span');
+    icon.className = 'p-icon';
+    icon.textContent = preset.icon;
+    const text = document.createElement('span');
+    text.textContent = preset.label;
+    btn.append(icon, text);
+    btn.addEventListener('click', () => choosePreset(preset.id));
+    const tools = document.createElement('div');
+    tools.className = 'preset-tools';
+    const fav = isFavoritePreset(preset.id);
+    const star = document.createElement('button');
+    star.type = 'button';
+    star.className = 'preset-tool star' + (fav ? ' on' : '');
+    star.textContent = fav ? '★' : '☆';
+    star.title = fav ? 'Убрать с нижней панели' : 'На нижнюю панель (в избранное)';
+    star.addEventListener('click', (event) => { event.stopPropagation(); toggleFavoritePreset(preset.id); });
+    tools.appendChild(star);
+    if (preset.custom) {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'preset-tool';
+      edit.textContent = '✎';
+      edit.title = 'Изменить свой пресет';
+      edit.addEventListener('click', (event) => { event.stopPropagation(); openPresetModal(preset.id); });
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'preset-tool del';
+      del.textContent = '×';
+      del.title = 'Удалить свой пресет';
+      del.addEventListener('click', (event) => { event.stopPropagation(); deleteCustomPreset(preset.id); });
+      tools.append(edit, del);
+    }
+    row.append(btn, tools);
+    presetListEl.appendChild(row);
+  };
+  if (customPresets.length > 0) {
+    const head = document.createElement('div');
+    head.className = 'preset-group';
+    head.textContent = 'Мои пресеты';
+    head.style.color = 'var(--pink)';
+    presetListEl.appendChild(head);
+    customPresets.forEach((preset) => makeRow(preset, 0));
+  }
   const groups: Array<[GeomKind, string]> = [['point', 'Точки'], ['line', 'Линии'], ['area', 'Площади']];
   for (const [geom, title] of groups) {
     const head = document.createElement('div');
@@ -780,24 +1090,163 @@ function renderPresets(): void {
     head.textContent = title + (drawGeom === geom ? ' · выбран' : '');
     head.style.color = geom === 'point' ? 'var(--yellow)' : geom === 'line' ? 'var(--blue)' : 'var(--green)';
     presetListEl.appendChild(head);
-    for (const preset of presetsForGeom(geom)) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'preset-item' + (activePresetId === preset.id ? ' active' : '') + (drawGeom && drawGeom !== geom ? ' dim' : '');
-      btn.dataset.preset = preset.id;
-      btn.style.setProperty('--c', MARKER_COLORS[PRESETS.indexOf(preset) % MARKER_COLORS.length]);
-      btn.title = preset.label + ' · ' + Object.entries(preset.tags).map(([k, v]) => k + '=' + v).join(', ');
-      const icon = document.createElement('span');
-      icon.className = 'p-icon';
-      icon.textContent = preset.icon;
-      const text = document.createElement('span');
-      text.textContent = preset.label;
-      btn.append(icon, text);
-      btn.addEventListener('click', () => choosePreset(preset.id));
-      presetListEl.appendChild(btn);
-    }
+    for (const preset of presetsForGeom(geom)) makeRow(preset, PRESETS.indexOf(preset));
+  }
+  renderFavorites();
+}
+
+// ── Окно «Свой пресет»: название, иконка, геометрия, теги ────────────────────
+let editingPresetId: string | null = null;
+let editingPresetGeom: GeomKind = 'point';
+let editingPresetTags: Array<{ key: string; value: string }> = [];
+
+function setPresetStatus(text: string, error = false): void {
+  presetStatusEl.textContent = text;
+  presetStatusEl.classList.toggle('error', error);
+}
+function renderPresetEmojiRow(): void {
+  presetEmojiRowEl.textContent = '';
+  for (const emoji of PRESET_EMOJIS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'preset-emoji-btn';
+    b.textContent = emoji;
+    b.title = 'Иконка ' + emoji;
+    b.addEventListener('click', () => { presetIconEl.value = emoji; });
+    presetEmojiRowEl.appendChild(b);
   }
 }
+function renderPresetGeomButtons(): void {
+  for (const b of Array.from(presetGeomRowEl.querySelectorAll<HTMLButtonElement>('button'))) {
+    b.classList.toggle('active', b.dataset.geom === editingPresetGeom);
+  }
+}
+function renderPresetTagRows(): void {
+  presetTagsEl.textContent = '';
+  editingPresetTags.forEach((row, index) => {
+    const line = document.createElement('div');
+    line.className = 'tag-line';
+    const k = document.createElement('input');
+    k.className = 'tag-k';
+    k.placeholder = 'ключ';
+    k.value = row.key;
+    k.setAttribute('list', 'preset-key-hints');
+    k.addEventListener('input', () => { editingPresetTags[index].key = k.value; });
+    const v = document.createElement('input');
+    v.className = 'tag-v';
+    v.placeholder = 'значение';
+    v.value = row.value;
+    v.addEventListener('input', () => { editingPresetTags[index].value = v.value; });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'tag-remove';
+    del.textContent = '×';
+    del.title = 'Убрать тег';
+    del.addEventListener('click', () => { editingPresetTags.splice(index, 1); renderPresetTagRows(); });
+    line.append(k, v, del);
+    presetTagsEl.appendChild(line);
+  });
+  // Подсказки ключей тегов (из всех пресетов и частых тегов).
+  let hints = document.getElementById('preset-key-hints') as HTMLDataListElement | null;
+  if (!hints) {
+    hints = document.createElement('datalist');
+    hints.id = 'preset-key-hints';
+    document.body.appendChild(hints);
+  }
+  hints.textContent = '';
+  const keys = new Set<string>(['name', 'surface', 'lit', 'material', 'height', 'tactile_paving', 'shelter', 'bench', 'bin']);
+  for (const pr of [...customPresets, ...PRESETS]) for (const key of Object.keys(pr.tags)) keys.add(key);
+  for (const key of keys) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.label = labelForKey(key);
+    hints.appendChild(opt);
+  }
+}
+function openPresetModal(editId: string | null = null, prefill?: { label?: string; icon?: string; geom?: GeomKind; tags?: Record<string, string> }): void {
+  if (teleporting) return;
+  closeRing();
+  editingPresetId = editId;
+  const existing = editId ? customPresets.find((p) => p.id === editId) ?? null : null;
+  const src: { label?: string; icon?: string; geom?: GeomKind; tags?: Record<string, string> } = existing ?? prefill ?? {};
+  presetTitleEl.textContent = existing ? 'Изменить свой пресет' : 'Свой пресет';
+  presetNameEl.value = src.label ?? '';
+  presetIconEl.value = src.icon ?? '🧩';
+  editingPresetGeom = src.geom ?? drawGeom ?? 'point';
+  editingPresetTags = Object.entries(src.tags ?? {}).map(([key, value]) => ({ key, value }));
+  if (editingPresetTags.length === 0) editingPresetTags = [{ key: '', value: '' }];
+  presetDeleteBtn.classList.toggle('hidden', !existing);
+  presetFromSelectionBtn.style.display = selection ? '' : 'none';
+  setPresetStatus('');
+  renderPresetEmojiRow();
+  renderPresetGeomButtons();
+  renderPresetTagRows();
+  presetModalEl.classList.remove('hidden');
+  window.setTimeout(() => { presetNameEl.focus(); presetNameEl.select(); }, 30);
+}
+function closePresetModal(): void {
+  presetModalEl.classList.add('hidden');
+}
+function fillPresetTagsFromSelection(): void {
+  if (!selection) { setPresetStatus('Ничего не выбрано на карте', true); return; }
+  const tags = selectedTags();
+  editingPresetTags = Object.entries(tags).map(([key, value]) => ({ key, value }));
+  if (editingPresetTags.length === 0) editingPresetTags = [{ key: '', value: '' }];
+  editingPresetGeom = selection.geom;
+  renderPresetGeomButtons();
+  renderPresetTagRows();
+  setPresetStatus('Теги взяты с выбранного объекта');
+}
+function savePresetFromModal(): void {
+  const label = presetNameEl.value.trim();
+  if (!label) { setPresetStatus('Введите название пресета', true); presetNameEl.focus(); return; }
+  const tags: Record<string, string> = {};
+  for (const row of editingPresetTags) {
+    const key = row.key.trim();
+    if (!key) continue;
+    tags[key] = row.value.trim();
+  }
+  if (Object.keys(tags).length === 0) { setPresetStatus('Добавьте хотя бы один тег (ключ и значение)', true); return; }
+  const icon = (presetIconEl.value.trim() || '🧩').slice(0, 4);
+  if (editingPresetId) {
+    const idx = customPresets.findIndex((p) => p.id === editingPresetId);
+    if (idx < 0) { closePresetModal(); return; }
+    const updated: Preset = { ...customPresets[idx], label, icon, geom: editingPresetGeom, tags };
+    customPresets = customPresets.map((p, i) => (i === idx ? updated : p));
+    saveCustomPresets();
+    closePresetModal();
+    if (activePresetId === updated.id) choosePreset(updated.id);
+    else { renderPresets(); setStatus('Пресет обновлён: ' + icon + ' ' + label); }
+    return;
+  }
+  if (customPresets.length >= MAX_CUSTOM_PRESETS) { setPresetStatus('Достигнут лимит своих пресетов (' + MAX_CUSTOM_PRESETS + ')', true); return; }
+  const id = 'custom:' + Date.now().toString(36) + Math.floor(Math.random() * 46656).toString(36);
+  const preset: Preset = {
+    id, label, icon, geom: editingPresetGeom, group: 'Мои пресеты',
+    color: CUSTOM_COLORS[customPresets.length % CUSTOM_COLORS.length], tags, custom: true,
+  };
+  customPresets = [...customPresets, preset];
+  saveCustomPresets();
+  closePresetModal();
+  choosePreset(id);
+  setStatus('Свой пресет сохранён и выбран: ' + icon + ' ' + label + ' · ☆ слева — закрепить на нижней панели');
+}
+function deleteCustomPreset(id: string): void {
+  const preset = customPresets.find((p) => p.id === id);
+  if (!preset) return;
+  customPresets = customPresets.filter((p) => p.id !== id);
+  favoritePresetIds = favoritePresetIds.filter((x) => x !== id);
+  saveCustomPresets();
+  saveFavoriteIds();
+  if (activePresetId === id) {
+    activePresetId = null;
+    if (drawGeom) setDrawGeom(drawGeom); else renderPresets();
+  } else {
+    renderPresets();
+  }
+  setStatus('Свой пресет удалён: ' + preset.label);
+}
+
 function syncGeomButtons(): void {
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.geom-tab'))) {
     btn.classList.toggle('active', btn.dataset.geom === drawGeom);
@@ -806,7 +1255,7 @@ function syncGeomButtons(): void {
   if (moveBtn) moveBtn.classList.toggle('active', grabbedNodeId !== null);
 }
 function choosePreset(id: string): void {
-  const preset = PRESET_BY_ID.get(id);
+  const preset = presetById(id);
   if (!preset) return;
   closeRing();
   cancelDraft(true);
@@ -823,14 +1272,14 @@ function setDrawGeom(geom: GeomKind | null): void {
   cancelDraft(true);
   drawGeom = geom;
   if (activePresetId) {
-    const preset = PRESET_BY_ID.get(activePresetId);
+    const preset = presetById(activePresetId);
     if (!preset || preset.geom !== geom) activePresetId = null;
   }
   syncGeomButtons();
   renderPresets();
   if (!geom) return;
   if (activePresetId) {
-    const preset = PRESET_BY_ID.get(activePresetId)!;
+    const preset = presetById(activePresetId)!;
     setStatus('Режим: ' + preset.label + '. ' + (geom === 'point'
       ? 'Кликните по земле или нажмите пробел — поставить точку'
       : 'Кликайте/пробел — вершины, Enter или двойной клик — закончить, Esc — отмена'));
@@ -1074,7 +1523,7 @@ function renderRing(): void {
   };
 
   if (view === 'presets') {
-    const presets = presetsForGeom(geom);
+    const presets = presetsForGeomAll(geom);
     const pageCount = Math.max(1, Math.ceil(presets.length / RING_PAGE_SIZE));
     const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
     const cameFromRoot = !!ringState.cameFromRoot;
@@ -1133,6 +1582,16 @@ function renderRing(): void {
     });
   } else if (view === 'addtag') {
     const list = addableTagsFor(geom, tags);
+    // Плюс теги из своих пресетов этой геометрии, которых ещё нет на объекте.
+    const knownKeys = new Set(list.map((t) => t.key));
+    for (const cp of customPresets) {
+      if (cp.geom !== geom) continue;
+      for (const key of Object.keys(cp.tags)) {
+        if (key in tags || knownKeys.has(key)) continue;
+        knownKeys.add(key);
+        list.push({ key, label: labelForKey(key), icon: iconForTagKey(key) });
+      }
+    }
     const perPage = list.length > 6 ? 5 : RING_PAGE_SIZE;
     const pageCount = Math.max(1, Math.ceil(list.length / perPage));
     const page = Math.min(pageCount - 1, Math.max(0, ringState.page ?? 0));
@@ -1364,7 +1823,7 @@ function endGrab(): void {
 function addDraftPoint(): void {
   if (!drawGeom) { setStatus('Сначала выберите тип объекта слева или нажмите 1/2/3', true); return; }
   if (!activePresetId) { setStatus('Без типа объекта нельзя — выберите тип слева', true); return; }
-  const preset = PRESET_BY_ID.get(activePresetId);
+  const preset = presetById(activePresetId);
   if (!preset || preset.geom !== drawGeom) { setStatus('Выберите тип объекта слева', true); return; }
   if (drawGeom === 'point') { createPointObject(preset, aimLon, aimLat); return; }
   draftPoints.push([aimLon, aimLat]);
@@ -1374,7 +1833,7 @@ function addDraftPoint(): void {
 }
 function finishDraft(): void {
   if (!drawGeom || drawGeom === 'point') return;
-  const preset = activePresetId ? PRESET_BY_ID.get(activePresetId) : null;
+  const preset = activePresetId ? presetById(activePresetId) : null;
   if (!preset || preset.geom !== drawGeom) { setStatus('Без типа объекта нельзя — выберите тип слева', true); return; }
   const minPts = drawGeom === 'area' ? 3 : 2;
   if (draftPoints.length < minPts) { setStatus('Слишком мало вершин: нужно минимум ' + minPts, true); return; }
@@ -1839,7 +2298,8 @@ function tryVault(now: number): boolean {
 function frame(now: number): void {
   const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
   lastFrame = now;
-  const modalOpen = !charModalEl.classList.contains('hidden');
+  const modalOpen = !charModalEl.classList.contains('hidden') || !teleportModalEl.classList.contains('hidden')
+    || !presetModalEl.classList.contains('hidden') || teleporting;
   const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement;
   let moving = false;
   if (!modalOpen && !typing) {
@@ -1979,6 +2439,18 @@ window.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && hasSavedCharacter) closeCharacterModal(false);
     return;
   }
+  if (presetModalEl.classList.contains('hidden') === false) {
+    if (event.key === 'Escape') { event.preventDefault(); closePresetModal(); }
+    return;
+  }
+  if (teleportModalEl.classList.contains('hidden') === false) {
+    if (event.key === 'Escape') { event.preventDefault(); closeTeleportDialog(); }
+    return;
+  }
+  if (teleporting) {
+    if (event.code === 'Space') event.preventDefault();
+    return;
+  }
   if (isTypingTarget(event.target)) return;
   if (event.code === 'KeyW' || event.code === 'KeyA' || event.code === 'KeyS' || event.code === 'KeyD'
       || event.code === 'ArrowUp' || event.code === 'ArrowDown' || event.code === 'ArrowLeft' || event.code === 'ArrowRight') {
@@ -2033,6 +2505,7 @@ window.addEventListener('keydown', (event) => {
     if (drawGeom || activePresetId) { setDrawGeom(null); activePresetId = null; renderPresets(); setStatus('Режим рисования выключен'); return; }
     return;
   }
+  if (key === 't' || event.code === 'KeyT') { event.preventDefault(); openTeleportDialog(); return; }
   if (key === 'm' || event.code === 'KeyM') { event.preventDefault(); moveSelectedByKey(); return; }
   if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); deleteSelected(); return; }
 });
@@ -2142,6 +2615,46 @@ for (const tab of Array.from(document.querySelectorAll<HTMLButtonElement>('.geom
     setDrawGeom(geom);
   });
 }
+customPresetAddBtn.addEventListener('click', () => openPresetModal(null));
+saveAsPresetBtn.addEventListener('click', () => {
+  if (!selection) return;
+  const tags = selectedTags();
+  const matched = findMatchingPreset(selection.geom, tags);
+  openPresetModal(null, {
+    label: matched ? matched.label : 'Мой пресет',
+    icon: matched ? matched.icon : '🧩',
+    geom: selection.geom,
+    tags: { ...tags },
+  });
+});
+presetGeomRowEl.addEventListener('click', (event) => {
+  const btn = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-geom]');
+  if (!btn) return;
+  editingPresetGeom = btn.dataset.geom as GeomKind;
+  renderPresetGeomButtons();
+});
+presetTagAddBtn.addEventListener('click', () => {
+  editingPresetTags.push({ key: '', value: '' });
+  renderPresetTagRows();
+  const inputs = presetTagsEl.querySelectorAll<HTMLInputElement>('.tag-k');
+  inputs[inputs.length - 1]?.focus();
+});
+presetFromSelectionBtn.addEventListener('click', () => fillPresetTagsFromSelection());
+$id('preset-cancel').addEventListener('click', () => closePresetModal());
+$id('preset-save').addEventListener('click', () => savePresetFromModal());
+presetDeleteBtn.addEventListener('click', () => {
+  if (!editingPresetId) return;
+  const id = editingPresetId;
+  closePresetModal();
+  deleteCustomPreset(id);
+});
+presetNameEl.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); savePresetFromModal(); } });
+$id('teleport-btn').addEventListener('click', () => openTeleportDialog());
+$id('teleport-cancel').addEventListener('click', () => closeTeleportDialog());
+teleportGoBtn.addEventListener('click', () => { void submitTeleport(); });
+teleportInputEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); void submitTeleport(); }
+});
 $id('undo-btn').addEventListener('click', () => undo());
 $id('redo-btn').addEventListener('click', () => redo());
 $id('export-btn').addEventListener('click', () => exportOsm());
@@ -2180,7 +2693,7 @@ document.addEventListener('click', (event) => {
 });
 
 if (import.meta.env.DEV) {
-  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, stops3d, xmas3d, barriers3d, getBarriers: () => barrierData, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
+  (window as unknown as Record<string, unknown>).__walker = { map, data, player, cam, motion, characterLayer, signalsLayer, stops3d, xmas3d, barriers3d, getBarriers: () => barrierData, startTeleport, parseTeleportCoords, geocodeTeleport, selectObject, refreshWorld, setDrawGeom, tryJump, PRESET_BY_ID };
 }
 
 // Начальные данные/инициализация
