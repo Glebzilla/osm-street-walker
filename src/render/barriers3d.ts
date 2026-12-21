@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { MercatorCoordinate, type CustomLayerInterface, type CustomRenderMethodInput, type Map as MapLibreMap } from 'maplibre-gl';
-import { PLANAR_REF, BARRIER_DEFAULT_HEIGHT, type BarrierData, type BarrierGate, type BarrierPiece, type BarrierStyle } from './barriers';
+import { PLANAR_REF, fromPlanar, BARRIER_DEFAULT_HEIGHT, type BarrierData, type BarrierGate, type BarrierPiece, type BarrierStyle } from './barriers';
 
 /**
  * 3D-заборы и стены (воксельно-блочный стиль, как герой и остановки):
@@ -212,10 +212,13 @@ export class Barriers3DLayer implements CustomLayerInterface {
     const pos = new Float32Array(batch.pos.length);
     const nrm = new Float32Array(batch.nrm.length);
     for (let i = 0; i < batch.pos.length; i += 3) {
-      // planar (x восток, y вверх, z север) → меркатор относительно REF (x восток, y север, z вверх)
-      pos[i] = batch.pos[i] * REF_UNIT;
-      pos[i + 1] = batch.pos[i + 2] * REF_UNIT;
-      pos[i + 2] = batch.pos[i + 1] * REF_UNIT;
+      // planar-метры → lon/lat → точный меркатор (через MercatorCoordinate), а не умножением на единый
+      // масштаб: иначе стены уезжали бы на ~0.7% по широте относительно реального положения.
+      const [lon, lat] = fromPlanar(batch.pos[i], batch.pos[i + 2]);
+      const m = MercatorCoordinate.fromLngLat([lon, lat], 0);
+      pos[i] = m.x - REF_MERC.x;
+      pos[i + 1] = m.y - REF_MERC.y;
+      pos[i + 2] = batch.pos[i + 1] * REF_UNIT; // высота в метрах
       nrm[i] = batch.nrm[i];
       nrm[i + 1] = batch.nrm[i + 2];
       nrm[i + 2] = batch.nrm[i + 1];
